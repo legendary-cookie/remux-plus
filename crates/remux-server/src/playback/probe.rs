@@ -1772,7 +1772,7 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
             .is_some()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn probe_with_fallback<F>(
     primary: db::Media,
     primary_url: Option<String>,

@@ -2233,6 +2233,9 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("0000000000020003")
+        );
+    }
+
     #[tokio::test]
     async fn resolves_to_downloading_clip_matches_redirect_and_rejects_other_clips() {
         let server = httpmock::MockServer::start();
