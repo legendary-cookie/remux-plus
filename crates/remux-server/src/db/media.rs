@@ -9365,6 +9365,9 @@ impl From<sdks::stremio::Stream> for Media {
                 .clone(),
             seeders: source.seeders,
             size: source.size,
+            video_hash: source
+                .video_hash
+                .clone(),
             duration: source.duration,
             subtitles: source
                 .subtitles
