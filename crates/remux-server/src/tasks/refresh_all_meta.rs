@@ -250,7 +250,11 @@ mod tests {
         RefreshAllMetaTask
             .run(
                 ctx.clone(),
-                std::sync::Arc::new(crate::tasks::TaskService::new(ctx.clone()).await.unwrap()),
+                std::sync::Arc::new(
+                    crate::tasks::TaskService::new(ctx.clone())
+                        .await
+                        .unwrap(),
+                ),
                 crate::common::ProgressReporter::new(std::sync::Arc::new(
                     std::sync::atomic::AtomicU64::new(0),
                 )),
@@ -269,7 +273,9 @@ mod tests {
             .unwrap();
 
         assert!(
-            primary_after.path.starts_with("https://"),
+            primary_after
+                .path
+                .starts_with("https://"),
             "expected remote primary image URL, got {}",
             primary_after.path
         );

@@ -55,6 +55,10 @@ fn subtitle_query_for(stream: &db::Media) -> crate::addons::SubtitleQuery {
                 .clone()
         }),
         video_size: info.and_then(|info| info.size),
+        video_hash: info.and_then(|info| {
+            info.video_hash
+                .clone()
+        }),
     }
 }
 
@@ -69,14 +73,27 @@ impl StreamService {
         background: bool,
         user_id: Option<Uuid>,
     ) -> Vec<crate::addons::SubtitleInfo> {
+        let mut query = subtitle_query_for(stream);
+        if query
+            .video_hash
+            .is_none()
+            && let Some(crate::stream::StreamDescriptor::Local(path)) = stream
+                .stream_info
+                .as_ref()
+                .map(|info| &info.descriptor)
+        {
+            let path = path.clone();
+            query.video_hash = tokio::task::spawn_blocking(move || {
+                crate::stream::compute_opensubtitles_hash(&path)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+        }
         ctx.addons
-            .fetch_subtitles(
-                item,
-                &subtitle_query_for(stream),
-                ctx,
-                background,
-                user_id,
-            )
+            .fetch_subtitles(item, &query, ctx, background, user_id)
             .await
     }
 }
@@ -2416,6 +2433,7 @@ mod tests {
             stream_info: Some(StreamInfo {
                 filename: Some("Show.S01E02.1080p.mkv".into()),
                 size: Some(42),
+                video_hash: Some("8e245d9679d31e12".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2425,6 +2443,7 @@ mod tests {
             crate::addons::SubtitleQuery {
                 filename: Some("Show.S01E02.1080p.mkv".into()),
                 video_size: Some(42),
+                video_hash: Some("8e245d9679d31e12".into()),
             }
         );
         assert_eq!(
