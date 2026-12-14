@@ -390,6 +390,41 @@ impl StreamDescriptor {
         )
     }
 
+    /// Whether this descriptor is an HTTP stream that resolves (directly or via
+    /// redirect) to AIOStreams's `"downloading.mp4"` caching clip.
+    pub(crate) async fn resolves_to_downloading_clip(&self) -> bool {
+        let Self::Http {
+            url,
+            request_headers,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if let Ok(parsed) = reqwest::Url::parse(url)
+            && is_aiostreams_downloading_clip(&parsed)
+        {
+            return true;
+        }
+        let mut request = AVAILABILITY_CLIENT.get(url);
+        for (key, value) in request_headers {
+            request = request.header(key.as_str(), value.as_str());
+        }
+        request = request.header(http::header::RANGE, "bytes=0-7");
+        match request
+            .send()
+            .await
+        {
+            Ok(response) => {
+                response
+                    .status()
+                    .is_success()
+                    && is_aiostreams_downloading_clip(response.url())
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Instantiate the runtime service for self-contained variants.
     /// Do **not** call this for `Opendal` — those must go through the addon.
     pub fn into_source(self) -> Box<dyn StreamSource> {
@@ -2198,6 +2233,59 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("0000000000020003")
+    #[tokio::test]
+    async fn resolves_to_downloading_clip_matches_redirect_and_rejects_other_clips() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/evicted");
+            then.status(307)
+                .header("Location", "/static/downloading.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/downloading.mp4");
+            then.status(200)
+                .body("caching clip");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/playback/error");
+            then.status(307)
+                .header("Location", "/static/500.mp4");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/static/500.mp4");
+            then.status(200)
+                .body("error clip");
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/movie.mp4");
+            then.status(200)
+                .body("real movie");
+        });
+
+        assert!(
+            StreamDescriptor::http(server.url("/playback/evicted"))
+                .resolves_to_downloading_clip()
+                .await
+        );
+        assert!(
+            StreamDescriptor::http(server.url("/static/downloading.mp4"))
+                .resolves_to_downloading_clip()
+                .await
+        );
+        assert!(
+            !StreamDescriptor::http(server.url("/playback/error"))
+                .resolves_to_downloading_clip()
+                .await
+        );
+        assert!(
+            !StreamDescriptor::http(server.url("/movie.mp4"))
+                .resolves_to_downloading_clip()
+                .await
         );
     }
 }
