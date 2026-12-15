@@ -39,6 +39,8 @@ pub enum SessionMessageType {
     UserDataChanged,
     SessionsStart,
     SessionsStop,
+    SyncPlayCommand,
+    SyncPlayGroupUpdate,
     KeepAlive,
     #[serde(other)]
     Other,
@@ -104,6 +106,14 @@ pub enum WsEvent {
         device_id: String,
         data: serde_json::Value,
     },
+    SyncPlayGroupUpdate {
+        target_sessions: Vec<String>,
+        data: serde_json::Value,
+    },
+    SyncPlayCommand {
+        target_sessions: Vec<String>,
+        data: serde_json::Value,
+    },
 }
 
 pub async fn ws_handler(
@@ -120,11 +130,47 @@ fn receives_user_update(viewer: &db::User, user_id: Uuid) -> bool {
     viewer.id == user_id || viewer.is_admin
 }
 
+struct SyncPlayWsGuard {
+    state: AppState,
+    session_key: String,
+}
+
+impl Drop for SyncPlayWsGuard {
+    fn drop(&mut self) {
+        self.state
+            .ctx
+            .sync_play
+            .on_ws_disconnect(
+                &self.session_key,
+                Some(
+                    &self
+                        .state
+                        .ctx
+                        .ws_tx,
+                ),
+            );
+    }
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSession) {
     let my_device_id = session
         .device
         .id
         .clone();
+    let my_session_key = crate::services::sync_play::session_key(
+        session
+            .user
+            .id,
+        &my_device_id,
+    );
+    state
+        .ctx
+        .sync_play
+        .on_ws_connect(&my_session_key);
+    let _sync_play_guard = SyncPlayWsGuard {
+        state: state.clone(),
+        session_key: my_session_key.clone(),
+    };
     info!(device_id = %my_device_id, "WS connection opened");
     let mut event_rx = state
         .ctx
@@ -264,6 +310,23 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
                         info!(target = %device_id, me = %my_device_id, "RemotePlay not for this connection");
                     }
                     Ok(WsEvent::RemotePlaystate { .. } | WsEvent::RemoteCommand { .. }) => {}
+                    Ok(WsEvent::SyncPlayGroupUpdate {
+                        target_sessions,
+                        data,
+                    }) if target_sessions.contains(&my_session_key) => {
+                        if !send_msg(&mut socket, SessionMessageType::SyncPlayGroupUpdate, Some(data)).await {
+                            return;
+                        }
+                    }
+                    Ok(WsEvent::SyncPlayCommand {
+                        target_sessions,
+                        data,
+                    }) if target_sessions.contains(&my_session_key) => {
+                        if !send_msg(&mut socket, SessionMessageType::SyncPlayCommand, Some(data)).await {
+                            return;
+                        }
+                    }
+                    Ok(WsEvent::SyncPlayGroupUpdate { .. } | WsEvent::SyncPlayCommand { .. }) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }

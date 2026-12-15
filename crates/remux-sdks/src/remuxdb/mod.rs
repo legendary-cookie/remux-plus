@@ -833,6 +833,30 @@ impl From<&MediaInfo> for MediaSourceInfo {
                 .collect(),
             remux: Some(crate::remux::MediaSourceRemuxInfo {
                 source: Some(crate::remux::ProbeOrigin::RemuxDb),
+                chapters: {
+                    let mut chapters: Vec<crate::remux::ChapterInfo> = version
+                        .chapters
+                        .iter()
+                        .filter_map(|ch| {
+                            let start = ch.start_time?;
+                            let ticks =
+                                crate::remux::ChapterInfo::ticks_from_seconds(start)?;
+                            Some(crate::remux::ChapterInfo {
+                                start_position_ticks: ticks,
+                                name: ch
+                                    .title
+                                    .clone(),
+                                image_date_modified: None,
+                            })
+                        })
+                        .collect();
+                    chapters.sort_by_key(|c| c.start_position_ticks);
+                    if chapters.is_empty() {
+                        None
+                    } else {
+                        Some(chapters)
+                    }
+                },
                 ..Default::default()
             }),
             ..Default::default()
@@ -1129,5 +1153,86 @@ mod tests {
             classify_metrics(Err(ClientError::Unauthorized)),
             MetricsLookup::Rejected
         ));
+    }
+
+    #[test]
+    fn media_info_chapters_convert_sorted_and_skip_negative() {
+        let mut info = media_info_with_container("matroska");
+        info.chapters = vec![
+            ChapterDetail {
+                id: Some(2),
+                title: Some("Chapter 2".to_string()),
+                start_time: Some(120.5),
+                end_time: Some(240.0),
+            },
+            ChapterDetail {
+                id: Some(0),
+                title: Some("Invalid".to_string()),
+                start_time: Some(-1e-9),
+                end_time: Some(0.0),
+            },
+            ChapterDetail {
+                id: Some(3),
+                title: Some("NaN".to_string()),
+                start_time: Some(f64::NAN),
+                end_time: Some(0.0),
+            },
+            ChapterDetail {
+                id: Some(4),
+                title: Some("Overflow".to_string()),
+                start_time: Some(f64::MAX),
+                end_time: Some(0.0),
+            },
+            ChapterDetail {
+                id: Some(1),
+                title: Some("Opening".to_string()),
+                start_time: Some(0.0),
+                end_time: Some(120.5),
+            },
+        ];
+
+        let src = MediaSourceInfo::from(&info);
+        let src_json = serde_json::to_value(&src).unwrap();
+        assert!(
+            src_json
+                .get("Chapters")
+                .is_none()
+        );
+        let chapters = src
+            .chapters()
+            .expect("chapters should be populated");
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(
+            chapters[0]
+                .name
+                .as_deref(),
+            Some("Opening")
+        );
+        assert_eq!(chapters[0].start_position_ticks, 0);
+        assert_eq!(
+            chapters[1]
+                .name
+                .as_deref(),
+            Some("Chapter 2")
+        );
+        assert_eq!(chapters[1].start_position_ticks, 1_205_000_000);
+
+        assert!(crate::remux::ChapterInfo::ticks_from_seconds(f64::NAN).is_none());
+        assert!(crate::remux::ChapterInfo::ticks_from_seconds(-1e-9).is_none());
+        assert!(crate::remux::ChapterInfo::ticks_from_seconds(f64::INFINITY).is_none());
+        assert!(crate::remux::ChapterInfo::ticks_from_seconds(f64::MAX).is_none());
+        assert!(crate::remux::ChapterInfo::ticks_from_seconds(864_000.1).is_none());
+        assert_eq!(
+            crate::remux::ChapterInfo::ticks_from_seconds(864_000.0),
+            Some(8_640_000_000_000)
+        );
+
+        let json = serde_json::to_value(&chapters[0]).unwrap();
+        assert_eq!(json["Name"], "Opening");
+        assert_eq!(json["StartPositionTicks"], 0);
+        assert!(
+            json.get("ImageDateModified")
+                .is_none()
+        );
     }
 }

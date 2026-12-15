@@ -3519,9 +3519,19 @@ pub enum ProbeOrigin {
 pub struct MediaSourceRemuxInfo {
     pub provider_info: Option<serde_json::Value>,
     pub source: Option<ProbeOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<Vec<ChapterInfo>>,
 }
 
 impl MediaSourceInfo {
+    pub fn chapters(&self) -> Option<&[ChapterInfo]> {
+        self.remux
+            .as_ref()
+            .and_then(|r| {
+                r.chapters
+                    .as_deref()
+            })
+    }
     /// True when this source's facts are a filename guess, not a completed
     /// probe. Callers deciding whether to skip a real probe/RemuxDB lookup
     /// must check this — `video_stream().is_some()` alone is not enough.
@@ -5192,6 +5202,29 @@ pub struct RemuxUserFlags {
     pub ignored: bool,
 }
 
+/// Maximum accepted chapter start timestamp in seconds (10 days) to guard
+/// against `f64 -> i64` tick multiplication overflow.
+const MAX_CHAPTER_SECONDS: f64 = 864_000.0;
+
+#[dto]
+pub struct ChapterInfo {
+    pub start_position_ticks: i64,
+    pub name: Option<String>,
+    pub image_date_modified: Option<String>,
+}
+
+impl ChapterInfo {
+    /// Converts raw chapter start time in seconds to 100ns Jellyfin ticks,
+    /// rejecting `NaN`, infinities, negative values (including tiny negatives
+    /// like `-1e-9`), and values exceeding [`MAX_CHAPTER_SECONDS`].
+    pub fn ticks_from_seconds(secs: f64) -> Option<i64> {
+        if !secs.is_finite() || secs < 0.0 || secs > MAX_CHAPTER_SECONDS {
+            return None;
+        }
+        Some((secs * 10_000_000.0).round() as i64)
+    }
+}
+
 #[dto]
 pub struct BaseItemDto {
     pub id: Uuid,
@@ -5314,7 +5347,8 @@ pub struct BaseItemDto {
     pub parent_thumb_image_tag: Option<String>,
     pub parent_primary_image_item_id: Option<Uuid>,
     pub parent_primary_image_tag: Option<String>,
-    //pub chapters: Option<Vec<ChapterInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<Vec<ChapterInfo>>,
     #[default(LocationType::FileSystem)]
     pub location_type: LocationType,
     pub iso_type: Option<String>,

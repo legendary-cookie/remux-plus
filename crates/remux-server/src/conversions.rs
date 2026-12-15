@@ -412,6 +412,7 @@ impl From<db::Media> for api::MediaSourceInfo {
                 .as_ref()
                 .and_then(|si| si.to_public_json()),
             source: probe_source,
+            ..Default::default()
         });
 
         let path = Some({
@@ -663,11 +664,20 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
         _ => "",
     };
     let lc = path_hint.to_ascii_lowercase();
-    let codec = if lc.ends_with(".vtt") {
+    let filename_lc = sub
+        .filename
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let codec = if lc.ends_with(".vtt") || filename_lc.ends_with(".vtt") {
         "webvtt"
-    } else if lc.ends_with(".srt") {
+    } else if lc.ends_with(".srt") || filename_lc.ends_with(".srt") {
         "subrip"
-    } else if lc.ends_with(".ass") || lc.ends_with(".ssa") {
+    } else if lc.ends_with(".ass")
+        || lc.ends_with(".ssa")
+        || filename_lc.ends_with(".ass")
+        || filename_lc.ends_with(".ssa")
+    {
         "ass"
     } else {
         "webvtt"

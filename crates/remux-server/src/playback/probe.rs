@@ -552,6 +552,35 @@ fn chapter_title_to_type(title: &str) -> Option<MediaSegmentType> {
     }
 }
 
+fn chapters_from_ffprobe(chapters: &[FfprobeChapter]) -> Option<Vec<api::ChapterInfo>> {
+    let mut parsed: Vec<api::ChapterInfo> = chapters
+        .iter()
+        .filter_map(|ch| {
+            let secs: f64 = ch
+                .start_time
+                .trim()
+                .parse()
+                .ok()?;
+            let start = api::ChapterInfo::ticks_from_seconds(secs)?;
+            let name = ch
+                .tags
+                .get("title")
+                .cloned();
+            Some(api::ChapterInfo {
+                start_position_ticks: start,
+                name,
+                image_date_modified: None,
+            })
+        })
+        .collect();
+    parsed.sort_by_key(|c| c.start_position_ticks);
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
 fn chapters_to_segments(chapters: &[FfprobeChapter]) -> MediaSegments {
     let mut segs = MediaSegments::default();
     for ch in chapters {
@@ -1297,6 +1326,7 @@ pub fn probe_media_with(
     // facts that derivation builds on.
 
     let segments = chapters_to_segments(&probe.chapters);
+    let chapters = chapters_from_ffprobe(&probe.chapters);
 
     Ok((
         api::MediaSourceInfo {
@@ -1308,6 +1338,7 @@ pub fn probe_media_with(
             size: file_size,
             remux: Some(api::MediaSourceRemuxInfo {
                 source: Some(api::ProbeOrigin::Ffprobe),
+                chapters,
                 ..Default::default()
             }),
             ..Default::default()

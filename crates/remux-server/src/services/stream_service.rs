@@ -38,6 +38,7 @@ fn hls_passthrough_source(stream: &db::Media) -> api::MediaSourceInfo {
     source.remux = Some(api::MediaSourceRemuxInfo {
         provider_info: None,
         source: Some(remux_sdks::remux::ProbeOrigin::Passthrough),
+        ..Default::default()
     });
     source
 }
@@ -1435,6 +1436,7 @@ impl StreamService {
                     .as_ref()
                     .and_then(|si| si.to_public_json()),
                 source: probe_source,
+                ..Default::default()
             });
 
             let remuxdb_enabled = probe_cfg

@@ -51,6 +51,12 @@ pub(super) async fn purge_by_kinds(ctx: &AppContext, kinds: &[&str]) -> Result<(
             .execute(&mut *conn)
             .await?;
 
+        sqlx::query(
+            "DELETE FROM remote_subtitles WHERE item_id IN (SELECT id FROM _purge_batch)",
+        )
+        .execute(&mut *conn)
+        .await?;
+
         sqlx::query(&format!("DELETE FROM media WHERE kind IN ({kinds_sql})"))
             .execute(&mut *conn)
             .await?;

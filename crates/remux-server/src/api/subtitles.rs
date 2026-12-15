@@ -1137,6 +1137,236 @@ pub async fn attachment_stream(
         .unwrap())
 }
 
+pub(crate) const MAX_REMOTE_SUBTITLE_BYTES: usize = 5 * 1024 * 1024;
+const REMOTE_SUBTITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_REMOTE_SUBTITLE_REDIRECTS: usize = 5;
+
+#[cfg(test)]
+pub(crate) const TEST_ALLOW_LOOPBACK_SUBTITLES_KEY: &str =
+    "test:allow_loopback_remote_subtitles";
+
+pub(crate) fn allow_loopback_remote_subtitles(_ctx: &crate::AppContext) -> bool {
+    #[cfg(test)]
+    {
+        _ctx.store
+            .get::<bool>(TEST_ALLOW_LOOPBACK_SUBTITLES_KEY)
+            .map(|b| *b)
+            .unwrap_or(false)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+pub(crate) fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10
+                || (a == 100 && (64..=127).contains(&b))
+                // Reserved 240.0.0.0/4
+                || a >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Validates a remote subtitle URL against SSRF rules:
+/// - only `http` and `https` schemes
+/// - no embedded credentials (`user:pass@`)
+/// - rejects localhost / `.local` / `.internal` hostnames
+/// - rejects loopback, private, link-local, unspecified, multicast, and CGNAT IPs
+pub(crate) fn validate_remote_subtitle_url(
+    raw: &str,
+) -> std::result::Result<reqwest::Url, &'static str> {
+    validate_remote_subtitle_url_inner(raw, false)
+}
+
+fn validate_remote_subtitle_url_inner(
+    raw: &str,
+    allow_loopback: bool,
+) -> std::result::Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "invalid subtitle URL")?;
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => return Err("unsupported subtitle URL scheme"),
+    }
+    if !url
+        .username()
+        .is_empty()
+        || url
+            .password()
+            .is_some()
+    {
+        return Err("subtitle URL must not contain userinfo");
+    }
+    let host = url
+        .host()
+        .ok_or("subtitle URL missing host")?;
+    match host {
+        url::Host::Ipv4(v4) => {
+            let ip = std::net::IpAddr::V4(v4);
+            if !(allow_loopback && ip.is_loopback()) && is_disallowed_ip(ip) {
+                return Err("subtitle URL points to a disallowed IP address");
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            let ip = std::net::IpAddr::V6(v6);
+            if !(allow_loopback && ip.is_loopback()) && is_disallowed_ip(ip) {
+                return Err("subtitle URL points to a disallowed IP address");
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lc = domain.to_ascii_lowercase();
+            let is_localhost = lc == "localhost" || lc.ends_with(".localhost");
+            if is_localhost && !allow_loopback {
+                return Err("subtitle URL points to localhost");
+            }
+            if lc.ends_with(".local") || lc.ends_with(".internal") {
+                return Err("subtitle URL points to an internal host");
+            }
+        }
+    }
+    Ok(url)
+}
+
+pub(crate) async fn validate_remote_subtitle_url_with_dns(
+    raw: &str,
+    allow_loopback: bool,
+) -> std::result::Result<reqwest::Url, &'static str> {
+    let url = if allow_loopback {
+        validate_remote_subtitle_url_inner(raw, true)?
+    } else {
+        validate_remote_subtitle_url(raw)?
+    };
+    if let Some(url::Host::Domain(domain)) = url.host() {
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(80);
+        let addrs = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|_| "subtitle host DNS lookup failed")?;
+        let mut saw_any = false;
+        for addr in addrs {
+            saw_any = true;
+            let ip = addr.ip();
+            if !(allow_loopback && ip.is_loopback()) && is_disallowed_ip(ip) {
+                return Err("subtitle host resolved to a disallowed IP address");
+            }
+        }
+        if !saw_any {
+            return Err("subtitle host DNS lookup returned no addresses");
+        }
+    }
+    Ok(url)
+}
+
+async fn fetch_http_subtitle_bytes(
+    initial_url: &str,
+    request_headers: &std::collections::HashMap<String, String>,
+    allow_loopback: bool,
+) -> anyhow::Result<axum::body::Bytes> {
+    let client = reqwest::Client::builder()
+        .timeout(REMOTE_SUBTITLE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| anyhow!("build subtitle http client: {e}"))?;
+
+    let mut current_url =
+        validate_remote_subtitle_url_with_dns(initial_url, allow_loopback)
+            .await
+            .map_err(|reason| anyhow!("blocked subtitle URL: {reason}"))?;
+
+    for _hop in 0..=MAX_REMOTE_SUBTITLE_REDIRECTS {
+        let mut req = client.get(current_url.clone());
+        for (k, v) in request_headers {
+            req = req.header(k, v);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow!("subtitle http fetch failed: {e}"))?;
+
+        if resp
+            .status()
+            .is_redirection()
+        {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| {
+                    v.to_str()
+                        .ok()
+                })
+                .ok_or_else(|| anyhow!("subtitle redirect missing Location header"))?;
+            let next_url = current_url
+                .join(location)
+                .map_err(|e| anyhow!("invalid subtitle redirect URL: {e}"))?;
+            current_url = validate_remote_subtitle_url_with_dns(
+                next_url.as_str(),
+                allow_loopback,
+            )
+            .await
+            .map_err(|reason| anyhow!("blocked subtitle redirect: {reason}"))?;
+            continue;
+        }
+
+        if !resp
+            .status()
+            .is_success()
+        {
+            return Err(anyhow!("upstream subtitle status {}", resp.status()));
+        }
+
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_REMOTE_SUBTITLE_BYTES
+        {
+            return Err(anyhow!(
+                "remote subtitle exceeds max size ({len} > {MAX_REMOTE_SUBTITLE_BYTES} bytes)"
+            ));
+        }
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("read subtitle chunk: {e}"))?
+        {
+            if buf.len() + chunk.len() > MAX_REMOTE_SUBTITLE_BYTES {
+                return Err(anyhow!(
+                    "remote subtitle exceeds max size ({MAX_REMOTE_SUBTITLE_BYTES} bytes)"
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        return Ok(axum::body::Bytes::from(buf));
+    }
+
+    Err(anyhow!(
+        "remote subtitle exceeded max redirects ({MAX_REMOTE_SUBTITLE_REDIRECTS})"
+    ))
+}
+
 /// Fetch the raw bytes of an external subtitle URL through our stream proxy.
 /// A refused/corrupt upstream response (flaky subtitle CDN) is treated as
 /// "subtitle unavailable", not a server error: the caller logs it and answers
@@ -1145,6 +1375,20 @@ async fn fetch_external_subtitle_bytes(
     state: &AppState,
     descriptor: &crate::stream::StreamDescriptor,
 ) -> anyhow::Result<axum::body::Bytes> {
+    if let crate::stream::StreamDescriptor::Http {
+        url,
+        request_headers,
+        ..
+    } = descriptor
+    {
+        return fetch_http_subtitle_bytes(
+            url,
+            request_headers,
+            allow_loopback_remote_subtitles(&state.ctx),
+        )
+        .await;
+    }
+
     let resp = match descriptor {
         crate::stream::StreamDescriptor::Opendal { addon_id, .. } => {
             let addon = state
@@ -1174,7 +1418,7 @@ async fn fetch_external_subtitle_bytes(
     {
         return Err(anyhow!("upstream subtitle status {}", resp.status()));
     }
-    axum::body::to_bytes(resp.into_body(), usize::MAX)
+    axum::body::to_bytes(resp.into_body(), MAX_REMOTE_SUBTITLE_BYTES)
         .await
         .map_err(|e| anyhow!("read subtitle bytes: {e}"))
 }
@@ -1391,16 +1635,26 @@ async fn local_sidecar_response(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn inject_sidecar_subtitles(
     source: &mut api::MediaSourceInfo,
     subtitles: Vec<crate::addons::SubtitleInfo>,
 ) -> Vec<SidecarSubtitleRoute> {
-    let next_idx = source
+    inject_sidecar_subtitles_from(source, subtitles, None)
+}
+
+pub(crate) fn inject_sidecar_subtitles_from(
+    source: &mut api::MediaSourceInfo,
+    subtitles: Vec<crate::addons::SubtitleInfo>,
+    min_start_index: Option<i64>,
+) -> Vec<SidecarSubtitleRoute> {
+    let current_next = source
         .media_streams
         .iter()
         .map(|stream| stream.index)
         .max()
         .map_or(0, |index| index + 1);
+    let next_idx = current_next.max(min_start_index.unwrap_or(0));
 
     subtitles
         .into_iter()
@@ -2550,6 +2804,7 @@ mod tests {
             remux: Some(api::MediaSourceRemuxInfo {
                 source: Some(api::ProbeOrigin::Ffprobe),
                 provider_info: Some(serde_json::json!({"filename": "Movie.mkv"})),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -2616,6 +2871,7 @@ mod tests {
             remux: Some(api::MediaSourceRemuxInfo {
                 source: Some(api::ProbeOrigin::Ffprobe),
                 provider_info: Some(serde_json::json!({"filename": "Movie.mkv"})),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -2687,6 +2943,7 @@ mod tests {
                     provider_info: Some(
                         serde_json::json!({"filename": "Movie.2026.mkv"}),
                     ),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

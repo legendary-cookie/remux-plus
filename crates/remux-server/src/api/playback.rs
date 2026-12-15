@@ -5,9 +5,10 @@ use axum::Json;
 use super::subtitles::{
     SidecarSubtitleRoute, SubtitleDedupSettings, append_external_subtitles,
     drop_unsupported_embedded_subtitles_with_external_match,
-    filter_external_subtitles_for_source, first_free_index, inject_sidecar_subtitles,
-    local_sidecars, provider_filename, push_local_sidecars,
-    save_sidecar_subtitle_routes, sidecar_block_start, without_sidecars,
+    filter_external_subtitles_for_source, first_free_index,
+    inject_sidecar_subtitles_from, local_sidecars, provider_filename,
+    push_local_sidecars, save_sidecar_subtitle_routes, sidecar_block_start,
+    without_sidecars,
 };
 use axum::{
     body::Body,
@@ -757,6 +758,18 @@ async fn items_playbackinfo_inner(
         }
         None => Vec::new(),
     };
+    let persisted_remote_subtitles: Vec<crate::addons::SubtitleInfo> =
+        db::RemoteSubtitle::list_for_item(
+            &state
+                .ctx
+                .db,
+            id,
+        )
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.to_subtitle_info())
+        .collect();
     let item_runtime_seconds = subtitle_media
         .as_ref()
         .and_then(|item| item.runtime);
@@ -1048,7 +1061,20 @@ async fn items_playbackinfo_inner(
                     .cloned(),
             );
         }
-        let routes = inject_sidecar_subtitles(&mut source, sidecars);
+        if !persisted_remote_subtitles.is_empty() {
+            let mut seen_urls: std::collections::HashSet<String> = sidecars
+                .iter()
+                .map(crate::api::subtitles::descriptor_to_subtitle_url)
+                .collect();
+            for sub in &persisted_remote_subtitles {
+                let key = crate::api::subtitles::descriptor_to_subtitle_url(sub);
+                if seen_urls.insert(key) {
+                    sidecars.push(sub.clone());
+                }
+            }
+        }
+        let routes =
+            inject_sidecar_subtitles_from(&mut source, sidecars, Some(first_free));
         let subtitle_source_id = source.id;
 
         apply_subtitle_delivery(

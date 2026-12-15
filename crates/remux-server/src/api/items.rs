@@ -199,22 +199,55 @@ impl ItemsQueryResultBuilder {
             }
             ItemsSource::Dtos(_) => db::Translations::none(),
         };
+        let want_chapters =
+            fields.is_some_and(|f| f.contains(&api::ItemFields::Chapters));
         let mut items: Vec<api::BaseItemDto> = match self.items {
-            ItemsSource::Raw(media) => media
-                .into_iter()
-                .map(|m| {
-                    let mut dto = api::db_media_to_item_for_list(
-                        m,
-                        self.hide_sources,
-                        fields,
-                        &translations,
-                    );
-                    if self.apply_permissions {
-                        apply_permissions(&mut dto, &self.user);
+            ItemsSource::Raw(media) => {
+                let mut direct_chapters: HashMap<Uuid, Vec<api::ChapterInfo>> =
+                    HashMap::new();
+                let mut missing_chapter_ids: Vec<Uuid> = Vec::new();
+                if want_chapters {
+                    for m in &media {
+                        if let Some(ch) = m
+                            .probe_data
+                            .as_ref()
+                            .and_then(|p| p.chapters())
+                            .and_then(normalize_chapters)
+                        {
+                            direct_chapters.insert(m.id, ch);
+                        } else if matches!(
+                            m.kind,
+                            db::MediaKind::Movie | db::MediaKind::Episode
+                        ) {
+                            missing_chapter_ids.push(m.id);
+                        }
                     }
-                    dto
-                })
-                .collect(),
+                    if !missing_chapter_ids.is_empty() {
+                        let batch =
+                            batch_chapters_for_items(db, &missing_chapter_ids).await;
+                        direct_chapters.extend(batch);
+                    }
+                }
+                media
+                    .into_iter()
+                    .map(|m| {
+                        let id = m.id;
+                        let mut dto = api::db_media_to_item_for_list(
+                            m,
+                            self.hide_sources,
+                            fields,
+                            &translations,
+                        );
+                        if want_chapters {
+                            dto.chapters = direct_chapters.remove(&id);
+                        }
+                        if self.apply_permissions {
+                            apply_permissions(&mut dto, &self.user);
+                        }
+                        dto
+                    })
+                    .collect()
+            }
             ItemsSource::Dtos(dtos) => {
                 if self.apply_permissions {
                     dtos.into_iter()
@@ -257,6 +290,7 @@ fn item_to_list_value(
     };
 
     for (field, names) in [
+        (F::Chapters, &["Chapters"][..]),
         (F::ExternalUrls, &["ExternalUrls"][..]),
         (F::Genres, &["Genres", "GenreItems"][..]),
         (F::MediaSources, &["MediaSources"][..]),
@@ -3524,8 +3558,109 @@ pub async fn item_for_user(
         base_item.can_download = Some(false);
     }
 
+    if fields.is_some_and(|f| f.contains(&api::ItemFields::Chapters)) {
+        base_item.chapters = extract_chapters_for_item(
+            &media,
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    }
+
     apply_permissions(&mut base_item, user);
     Ok(Some(base_item))
+}
+
+fn normalize_chapters(raw: &[api::ChapterInfo]) -> Option<Vec<api::ChapterInfo>> {
+    let mut chapters: Vec<api::ChapterInfo> = raw
+        .iter()
+        .filter(|c| c.start_position_ticks >= 0)
+        .cloned()
+        .collect();
+    chapters.sort_by_key(|c| c.start_position_ticks);
+    if chapters.is_empty() {
+        None
+    } else {
+        Some(chapters)
+    }
+}
+
+async fn batch_chapters_for_items(
+    db: &sqlx::SqlitePool,
+    item_ids: &[Uuid],
+) -> HashMap<Uuid, Vec<api::ChapterInfo>> {
+    if item_ids.is_empty() {
+        return HashMap::new();
+    }
+    let sources = db::Media::get_by_filter(
+        db,
+        &db::MediaFilter {
+            parent_ids: Some(item_ids.to_vec()),
+            kind: Some(vec![db::MediaKind::Stream]),
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|r| r.records)
+    .unwrap_or_default();
+
+    let mut out = HashMap::new();
+    for source in sources {
+        let Some(parent_id) = source.parent_id else {
+            continue;
+        };
+        if out.contains_key(&parent_id) {
+            continue;
+        }
+        if let Some(chapters) = source
+            .probe_data
+            .as_ref()
+            .and_then(|p| p.chapters())
+            .and_then(normalize_chapters)
+        {
+            out.insert(parent_id, chapters);
+        }
+    }
+    out
+}
+
+async fn extract_chapters_for_item(
+    media: &db::Media,
+    db: &sqlx::SqlitePool,
+) -> Option<Vec<api::ChapterInfo>> {
+    if let Some(chapters) = media
+        .probe_data
+        .as_ref()
+        .and_then(|p| p.chapters())
+        .and_then(normalize_chapters)
+    {
+        return Some(chapters);
+    }
+
+    if let Some(sources) = media
+        .sources
+        .as_deref()
+    {
+        for source in sources {
+            if let Some(chapters) = source
+                .probe_data
+                .as_ref()
+                .and_then(|p| p.chapters())
+                .and_then(normalize_chapters)
+            {
+                return Some(chapters);
+            }
+        }
+        return None;
+    }
+
+    if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
+        let mut batch = batch_chapters_for_items(db, &[media.id]).await;
+        return batch.remove(&media.id);
+    }
+
+    None
 }
 
 /// Jellyfin web requests `/Items/livetv` (literal string) when navigating to
@@ -12415,6 +12550,188 @@ mod tests {
                 .json();
             assert!(!has_real_source(&fast), "{path}: {fast}");
         }
+    }
+
+    #[test]
+    fn normalize_chapters_sorts_and_skips_negative_ticks() {
+        use super::normalize_chapters;
+        use crate::api;
+
+        let raw = vec![
+            api::ChapterInfo {
+                start_position_ticks: 300_000_000,
+                name: Some("Ending".to_string()),
+                image_date_modified: None,
+            },
+            api::ChapterInfo {
+                start_position_ticks: -10_000_000,
+                name: Some("Invalid".to_string()),
+                image_date_modified: None,
+            },
+            api::ChapterInfo {
+                start_position_ticks: 0,
+                name: Some("Opening".to_string()),
+                image_date_modified: None,
+            },
+        ];
+        let normalized = normalize_chapters(&raw).expect("non-empty chapters");
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(
+            normalized[0]
+                .name
+                .as_deref(),
+            Some("Opening")
+        );
+        assert_eq!(normalized[0].start_position_ticks, 0);
+        assert_eq!(
+            normalized[1]
+                .name
+                .as_deref(),
+            Some("Ending")
+        );
+        assert_eq!(normalized[1].start_position_ticks, 300_000_000);
+        assert!(normalize_chapters(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn single_item_returns_chapters_only_when_requested() {
+        use crate::api;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let ctx = &guard.0;
+        let now = Utc::now().naive_utc();
+
+        let movie =
+            insert_media(&ctx.db, "Chapter Movie", db::MediaKind::Movie, "tt7778889")
+                .await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let mut stream = db::Media {
+            title: "ChapterMovie.2026.1080p.mkv".to_string(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(movie.id),
+            idx: Some(0),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::Local(
+                    "ChapterMovie.2026.1080p.mkv".into(),
+                ),
+                filename: Some("ChapterMovie.2026.1080p.mkv".to_string()),
+                ..Default::default()
+            }),
+            probe_data: Some(api::MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                run_time_ticks: Some(600_000_000),
+                media_streams: vec![api::MediaStream {
+                    codec: Some("h264".to_string()),
+                    type_: api::MediaStreamType::Video,
+                    index: 0,
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..Default::default()
+                }],
+                remux: Some(api::MediaSourceRemuxInfo {
+                    source: Some(api::ProbeOrigin::Ffprobe),
+                    chapters: Some(vec![
+                        api::ChapterInfo {
+                            start_position_ticks: 200_000_000,
+                            name: Some("Act II".to_string()),
+                            image_date_modified: None,
+                        },
+                        api::ChapterInfo {
+                            start_position_ticks: -5,
+                            name: Some("Bogus".to_string()),
+                            image_date_modified: None,
+                        },
+                        api::ChapterInfo {
+                            start_position_ticks: 0,
+                            name: Some("Act I".to_string()),
+                            image_date_modified: None,
+                        },
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        stream
+            .save(&ctx.db)
+            .await
+            .unwrap();
+
+        let path = format!("/users/{}/items/{}", Uuid::nil(), movie.id);
+        let with_chapters: serde_json::Value = server
+            .get(&path)
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_query_params(&[("Fields", "Chapters")])
+            .await
+            .json();
+
+        let chapters = with_chapters["Chapters"]
+            .as_array()
+            .expect("Chapters should be present when requested");
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0]["Name"], "Act I");
+        assert_eq!(chapters[0]["StartPositionTicks"], 0);
+        assert_eq!(chapters[1]["Name"], "Act II");
+        assert_eq!(chapters[1]["StartPositionTicks"], 200_000_000);
+
+        let without_chapters: serde_json::Value = server
+            .get(&path)
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        assert!(
+            without_chapters
+                .get("Chapters")
+                .is_none(),
+            "Chapters should be omitted when not requested: {without_chapters}"
+        );
+
+        // List endpoint with Fields=Chapters must also batch-populate Chapters.
+        let movie2 =
+            insert_media(&ctx.db, "Other Movie", db::MediaKind::Movie, "tt7778890")
+                .await;
+        let ids_param = format!("{},{}", movie.id, movie2.id);
+        let list_with_chapters: serde_json::Value = server
+            .get(&format!("/users/{}/items", Uuid::nil()))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .add_query_params(&[("Ids", ids_param.as_str()), ("Fields", "Chapters")])
+            .await
+            .json();
+        let list_item = list_with_chapters["Items"]
+            .as_array()
+            .expect("Items array")
+            .iter()
+            .find(|i| {
+                i["Id"]
+                    == movie
+                        .id
+                        .simple()
+                        .to_string()
+            })
+            .expect("movie in list");
+        let list_chapters = list_item["Chapters"]
+            .as_array()
+            .unwrap_or_else(|| panic!("Chapters missing on list item: {list_item}"));
+        assert_eq!(list_chapters.len(), 2);
+        assert_eq!(list_chapters[0]["Name"], "Act I");
     }
 
     /// `DELETE /Items?ids=` removes every listed item and tells connected

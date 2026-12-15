@@ -7,6 +7,7 @@ pub mod resolve;
 pub mod stream_provider;
 pub(crate) mod stream_service;
 pub mod stremio;
+pub mod sync_play;
 pub(crate) mod version_id;
 
 pub use resolve::MediaResolveService;
