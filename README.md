@@ -1,18 +1,29 @@
 <div align="center">
-   <img width="200" height="200" src="logo.png" alt="Logo">
+   <img width="200" height="200" src="logo.png" alt="Remux Plus Logo">
 </div>
 
 <div align="center">
-  <h1><b>Remux</b></h1>
-  <p><i>self-hosted media server with a Jellyfin-compatible API</i></p>
-<a href="https://discord.gg/rEbhk4RBhs">
-    <img src="https://img.shields.io/badge/Talk%20on-Discord-brightgreen">
-</a>
+  <h1><b>Remux Plus</b></h1>
+  <p><i>Enhanced self-hosted media server with a Jellyfin-compatible API, Watch Together, Chapters, and Viewing Stats</i></p>
 </div>
 
 ---
 
-Remux is a Jellyfin-compatible media server that brings Stremio add-ons, local files, and WebDAV sources together under one roof. Music streams from its own dedicated pipeline with support for remote sources. Use any Jellyfin client to browse, search, and play without any client changes. Written in Rust.
+**Remux Plus** is a personal fork of [lostb1t/remux](https://github.com/lostb1t/remux) paired with [remux-plus-client](https://github.com/legendary-cookie/remux-plus-client). It brings Stremio add-ons, local files, WebDAV sources, and torrents together behind a Jellyfin-compatible API written in Rust.
+
+## What's New in Remux Plus
+
+- **Watch History, Viewing Stats & Personalized Recommendations**
+  - `GET /remux/users/{id}/history` — chronological per-user watch history with series/season/episode metadata, progress %, play count, pagination, and kind filters.
+  - `GET /remux/users/{id}/stats` — real SQLite watch time, movies/episodes/tracks/plays, current & longest streaks, top genres, most-watched shows, and 14-day daily activity breakdown.
+  - `GET /remux/users/{id}/recommendations` — personalized unwatched movie/series scoring based on watched + favorited genre affinity with audience-rating tie-breaker (excluding watched, favorited, and ignored items).
+  - Strictly scoped to `self` or `admin` (403 Forbidden on cross-user access).
+- **Native Watch Together / SyncPlay Rooms**
+  Full Jellyfin-compatible `/SyncPlay/{List,New,Join,Leave,SetNewQueue,Ready,Unpause,Pause,Seek,Stop}` REST + WebSocket room engine with per-device `user_id:device_id` session keying and live elapsed-time projection.
+- **Chapters API (`BaseItemDto.chapters`)**
+  Populates `ChapterInfo` entries from media probe data on single-item and batched list endpoints whenever `Fields=Chapters` is requested.
+- **SSRF-Hardened Remote Subtitle Persistence**
+  Persists downloaded remote subtitles in SQLite (`POST /Items/{id}/RemoteSearch/Subtitles/{id}`) with public-destination DNS + redirect SSRF validation, 5 MiB size cap, item/user ownership checks, and automatic `PlaybackInfo` injection.
 
 ---
 
