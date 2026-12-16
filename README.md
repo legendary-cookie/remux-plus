@@ -1,5 +1,5 @@
 <div align="center">
-   <img width="200" height="200" src="logo.png" alt="Remux Plus Logo">
+   <img width="200" height="200" src="logo-remux-plus.png" alt="Remux Plus Logo">
 </div>
 
 <div align="center">
