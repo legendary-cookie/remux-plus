@@ -25,6 +25,18 @@
 - **SSRF-Hardened Remote Subtitle Persistence**
   Persists downloaded remote subtitles in SQLite (`POST /Items/{id}/RemoteSearch/Subtitles/{id}`) with public-destination DNS + redirect SSRF validation, 5 MiB size cap, item/user ownership checks, and automatic `PlaybackInfo` injection.
 
+## Remux vs Remux Plus (Server)
+
+| Capability | Upstream `remux` | `remux-plus` |
+| --- | --- | --- |
+| **Watch History API** | Not included | **`GET /remux/users/{id}/history`** — chronological history with series/season/episode metadata, progress %, play count, pagination, and kind filters |
+| **Viewing Stats API** | Not included | **`GET /remux/users/{id}/stats`** — real SQLite watch time, movies/episodes/tracks/plays, current & longest streaks, top genres, most-watched shows, 14-day activity strip, timeframe filter |
+| **Personalized Recommendations API** | Not included | **`GET /remux/users/{id}/recommendations`** — unwatched movie/series scoring by watched + favorited genre affinity with rating tie-breaker (excludes watched, favorited, ignored) |
+| **Watch Together / SyncPlay** | Not included | **Full `/SyncPlay/*` REST + WebSocket room engine** (`List`, `New`, `Join`, `Leave`, `SetNewQueue`, `Ready`, `Pause`, `Unpause`, `Seek`, `Stop`) with per-device `user_id:device_id` session keying |
+| **Chapters API** | `BaseItemDto.chapters` commented out (`None`) | **Populated `BaseItemDto.chapters` + `ChapterInfo`** from media probe data on single-item and batched list endpoints (`Fields=Chapters`) |
+| **Remote Subtitle Download** | `POST /Items/{id}/RemoteSearch/Subtitles/{id}` was a `204` no-op | **SSRF-hardened SQLite persistence** (public DNS + 5-hop redirect checks, 5 MiB cap, ownership checks), injected into `PlaybackInfo` and servable via `/Subtitles/{idx}/0/Stream.{vtt,ass}` |
+| **Per-User Access Control** | Standard Jellyfin auth | Enforces strict `self || admin` (`403 Forbidden` on cross-user access) on all Remux Plus user endpoints |
+
 ---
 
 ## Features
