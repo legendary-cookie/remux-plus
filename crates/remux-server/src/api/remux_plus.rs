@@ -490,7 +490,10 @@ fn build_stats(
             item_watch_seconds(row.play_count, row.playback_position, row.runtime);
         total_watch_seconds = total_watch_seconds.saturating_add(seconds);
         let played = row.play_count > 0;
-        total_plays = total_plays.saturating_add(row.play_count.max(0));
+        total_plays = total_plays.saturating_add(
+            row.play_count
+                .max(0),
+        );
 
         match row.kind {
             db::MediaKind::Movie => movies += i64::from(played),
@@ -679,15 +682,156 @@ pub async fn remux_user_stats(
 }
 
 // ---------------------------------------------------------------------------
-// Recommendations
+// Recommendations (V2 Engine)
 // ---------------------------------------------------------------------------
+
+const SHELF_DEFAULT_LIMIT: i64 = 12;
+const DIVERSITY_WINDOW: usize = 12;
+const DIVERSITY_MAX_PER_GENRE: usize = 3;
+const READY_TO_PLAY_BOOST: f64 = 4.0;
+const DIRECTOR_ROLE_WEIGHT: f64 = 2.5;
+const ACTOR_ROLE_WEIGHT: f64 = 1.2;
+const MAX_TOP_SEEDS: usize = 20;
+const HIDDEN_GEM_MIN_RATING: f64 = 7.2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecommendationMood {
+    MindBending,
+    Cozy,
+    EdgeOfSeat,
+    DarkGritty,
+    FeelGood,
+    EpicWorlds,
+    LaughOutLoud,
+    Tearjerker,
+}
+
+impl RecommendationMood {
+    pub(crate) fn parse(slug: &str) -> Option<Self> {
+        match slug
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "mind-bending" => Some(Self::MindBending),
+            "cozy" => Some(Self::Cozy),
+            "edge-of-seat" => Some(Self::EdgeOfSeat),
+            "dark-gritty" => Some(Self::DarkGritty),
+            "feel-good" => Some(Self::FeelGood),
+            "epic-worlds" => Some(Self::EpicWorlds),
+            "laugh-out-loud" => Some(Self::LaughOutLoud),
+            "tearjerker" => Some(Self::Tearjerker),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::MindBending => "Mind-Bending",
+            Self::Cozy => "Cozy",
+            Self::EdgeOfSeat => "Edge of Your Seat",
+            Self::DarkGritty => "Dark & Gritty",
+            Self::FeelGood => "Feel-Good",
+            Self::EpicWorlds => "Epic Worlds",
+            Self::LaughOutLoud => "Laugh Out Loud",
+            Self::Tearjerker => "Tearjerker",
+        }
+    }
+
+    fn genres(self) -> &'static [&'static str] {
+        match self {
+            Self::MindBending => &[
+                "sci-fi",
+                "science fiction",
+                "mystery",
+                "thriller",
+                "psychological",
+                "fantasy",
+                "cyberpunk",
+            ],
+            Self::Cozy => &[
+                "comedy",
+                "family",
+                "romance",
+                "animation",
+                "slice of life",
+                "adventure",
+            ],
+            Self::EdgeOfSeat => &[
+                "thriller", "action", "crime", "horror", "suspense", "mystery",
+            ],
+            Self::DarkGritty => &[
+                "crime", "noir", "thriller", "horror", "drama", "war", "dark",
+            ],
+            Self::FeelGood => &[
+                "comedy",
+                "romance",
+                "family",
+                "music",
+                "musical",
+                "animation",
+                "adventure",
+            ],
+            Self::EpicWorlds => &[
+                "fantasy",
+                "sci-fi",
+                "science fiction",
+                "adventure",
+                "action",
+                "history",
+                "war",
+            ],
+            Self::LaughOutLoud => &["comedy", "animation", "satire", "parody"],
+            Self::Tearjerker => {
+                &["drama", "romance", "biography", "history", "war", "family"]
+            }
+        }
+    }
+
+    fn matches_genres(self, genres: &[String]) -> bool {
+        let targets = self.genres();
+        genres
+            .iter()
+            .any(|g| {
+                let gl = g.to_ascii_lowercase();
+                targets
+                    .iter()
+                    .any(|t| gl == *t)
+            })
+    }
+}
+
+pub(crate) fn parse_optional_mood(
+    raw: Option<&str>,
+) -> Result<Option<RecommendationMood>> {
+    let Some(s) = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    RecommendationMood::parse(s)
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow::anyhow!("unknown mood '{s}'").context_bad_request(
+                "unknown mood; expected one of: mind-bending, cozy, edge-of-seat, \
+             dark-gritty, feel-good, epic-worlds, laugh-out-loud, tearjerker",
+            )
+        })
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RecommendationsQuery {
     pub limit: Option<i64>,
+    pub mood: Option<String>,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Deserialize)]
+pub struct RecommendationShelvesQuery {
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct RecommendationItem {
     pub id: Uuid,
@@ -698,6 +842,8 @@ pub struct RecommendationItem {
     pub genres: Vec<String>,
     pub match_reason: String,
     pub score: f64,
+    #[serde(rename = "ReadyToPlay")]
+    pub ready_to_play: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -708,12 +854,70 @@ pub struct RecommendationsResponse {
     pub items: Vec<RecommendationItem>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RecommendationShelf {
+    pub key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<RecommendationItem>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RecommendationShelvesResponse {
+    pub shelves: Vec<RecommendationShelf>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MovieSeedRecommendation {
+    pub seed_id: Uuid,
+    pub seed_title: String,
+    pub favorite: bool,
+    pub item_ids: Vec<Uuid>,
+}
+
 #[derive(Debug, sqlx::FromRow)]
-struct ProfileRow {
-    tag: String,
+struct SeedStateRow {
     media_id: Uuid,
+    title: String,
+    kind: db::MediaKind,
+    runtime: Option<i64>,
     play_count: i64,
+    playback_position: i64,
     favorite: bool,
+    ignored: bool,
+    age_days: Option<f64>,
+    last_played_age_days: Option<f64>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct EpisodeSignalRow {
+    series_id: Uuid,
+    series_title: String,
+    watched_episodes: i64,
+    min_age_days: Option<f64>,
+    abandoned_episodes: i64,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct MediaTagPair {
+    media_id: Uuid,
+    tag: String,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct TagDfRow {
+    tag: String,
+    df: i64,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct PersonRelRow {
+    media_id: Uuid,
+    person_id: Uuid,
+    person_name: String,
+    role: String,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -723,262 +927,440 @@ struct CandidateRow {
     kind: db::MediaKind,
     rating: Option<f64>,
     year: Option<i64>,
+    ready_to_play: bool,
     tag: Option<String>,
 }
 
-/// The user's taste: lowercase genre -> (display name, weight). A watched item
-/// adds 1 to each of its genres, a favorite adds 2 more.
-fn build_taste_profile(rows: &[ProfileRow]) -> Vec<(String, f64)> {
-    let mut seen: HashSet<(Uuid, String)> = HashSet::new();
-    let mut weights: HashMap<String, (String, f64)> = HashMap::new();
-    for r in rows {
-        if is_internal_tag(&r.tag) {
-            continue;
-        }
-        let name = r
-            .tag
-            .trim();
-        let key = name.to_lowercase();
-        if !seen.insert((r.media_id, key.clone())) {
-            continue;
-        }
-        let w = f64::from(u8::from(r.play_count > 0))
-            + 2.0 * f64::from(u8::from(r.favorite));
-        weights
-            .entry(key)
-            .or_insert_with(|| (name.to_string(), 0.0))
-            .1 += w;
+#[derive(Debug, Clone)]
+struct SeedItem {
+    id: Uuid,
+    title: String,
+    kind: db::MediaKind,
+    signal: f64,
+    favorite: bool,
+    genres: Vec<String>,
+    people: Vec<(Uuid, String, f64)>, // (person_id, person_name, role_weight)
+}
+
+#[derive(Debug, Clone)]
+struct PersonAffinity {
+    name: String,
+    is_director: bool,
+    weight: f64,
+}
+
+#[derive(Debug, Clone)]
+struct CandidateData {
+    id: Uuid,
+    title: String,
+    kind: db::MediaKind,
+    rating: Option<f64>,
+    year: Option<i64>,
+    ready_to_play: bool,
+    genres: Vec<String>,
+    people: Vec<(Uuid, String, f64)>,
+}
+
+#[derive(Debug, Clone)]
+struct ScoredCandidate {
+    item: RecommendationItem,
+    primary_genre: Option<String>,
+}
+
+/// Half-life recency decay (365-day half-life, 0.5 floor) for non-negative
+/// viewing signals.
+pub(crate) fn recency_decay(weight: f64, age_days: f64) -> f64 {
+    if weight > 0.0 {
+        weight * (0.5 + 0.5 * 0.5_f64.powf(age_days.max(0.0) / 365.0))
+    } else {
+        weight
     }
-    let mut profile: Vec<(String, f64)> = weights
-        .into_values()
-        .filter(|(_, w)| *w > 0.0)
-        .collect();
-    profile.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| {
-                a.0.to_lowercase()
-                    .cmp(&b.0.to_lowercase())
-            })
-    });
-    profile.truncate(PROFILE_GENRES);
-    profile
+}
+
+/// Signed signal (-1.0..=+1.0) for a movie interaction.
+pub(crate) fn compute_movie_signal(
+    play_count: i64,
+    playback_position: i64,
+    runtime: Option<i64>,
+    favorite: bool,
+    ignored: bool,
+    age_days: Option<f64>,
+    last_played_age_days: Option<f64>,
+) -> f64 {
+    if ignored {
+        return -0.8;
+    }
+    let abandoned = !favorite
+        && play_count == 0
+        && playback_position > 0
+        && runtime.is_some_and(|rt| rt > 0 && playback_position.saturating_mul(2) < rt)
+        && last_played_age_days.is_some_and(|d| d > 14.0);
+
+    let viewing = if play_count >= 2 {
+        0.9
+    } else if play_count == 1 {
+        0.7
+    } else if abandoned {
+        -0.4
+    } else {
+        0.0
+    };
+
+    let decayed = recency_decay(viewing, age_days.unwrap_or(0.0));
+    let with_fav = if favorite { decayed + 0.6 } else { decayed };
+    with_fav.clamp(-1.0, 1.0)
+}
+
+/// Signed signal (-1.0..=+1.0) for a series interaction.
+pub(crate) fn compute_series_signal(
+    watched_episodes: i64,
+    series_play_count: i64,
+    favorite: bool,
+    ignored: bool,
+    abandoned: bool,
+    age_days: Option<f64>,
+) -> f64 {
+    if ignored {
+        return -0.8;
+    }
+    let viewing = if watched_episodes > 0 {
+        (0.2 + 0.07 * watched_episodes as f64).min(0.9)
+    } else if series_play_count >= 2 {
+        0.9
+    } else if series_play_count == 1 {
+        0.7
+    } else if abandoned && !favorite {
+        -0.4
+    } else {
+        0.0
+    };
+
+    let decayed = recency_decay(viewing, age_days.unwrap_or(0.0));
+    let with_fav = if favorite { decayed + 0.6 } else { decayed };
+    with_fav.clamp(-1.0, 1.0)
+}
+
+/// Inverse document frequency for a genre/tag across the library.
+pub(crate) fn tag_idf(total_docs: f64, df: f64) -> f64 {
+    1.0 + (total_docs.max(1.0) / (1.0 + df.max(0.0))).ln()
+}
+
+/// Bayesian rating shrinkage towards a 6.4 prior (25 pseudo-votes vs 50 weight).
+pub(crate) fn bayesian_rating(rating: Option<f64>) -> Option<f64> {
+    rating
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| (r.clamp(0.0, 10.0) * 50.0 + 6.4 * 25.0) / 75.0)
+}
+
+fn role_weight(role: &str) -> Option<(f64, bool)> {
+    match role
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "director" => Some((DIRECTOR_ROLE_WEIGHT, true)),
+        "actor" | "cast" => Some((ACTOR_ROLE_WEIGHT, false)),
+        _ => None,
+    }
 }
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Scores one candidate: any genre match is worth 10..=100 points depending on
-/// how much of the user's taste it covers; the audience rating (0..=10) adds at
-/// most one point, so it only separates items with a similar match.
-fn score_candidate(
-    genres: &[String],
-    rating: Option<f64>,
-    profile: &[(String, f64)],
-) -> (f64, Vec<String>) {
-    let total: f64 = profile
-        .iter()
-        .map(|(_, w)| *w)
-        .sum();
-    let mut matched: Vec<(&str, f64)> = profile
-        .iter()
-        .filter(|(name, _)| {
-            genres
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case(name))
-        })
-        .map(|(name, w)| (name.as_str(), *w))
-        .collect();
-    matched.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-    });
-    let matched_weight: f64 = matched
-        .iter()
-        .map(|(_, w)| *w)
-        .sum();
-    let genre_points = if matched.is_empty() || total <= 0.0 {
-        0.0
-    } else {
-        10.0 + 90.0 * (matched_weight / total).min(1.0)
-    };
-    let rating_points = rating
-        .filter(|r| r.is_finite())
-        .map_or(0.0, |r| r.clamp(0.0, 10.0) / 10.0);
-    (
-        round2(genre_points + rating_points),
-        matched
-            .into_iter()
-            .map(|(n, _)| n.to_string())
-            .collect(),
-    )
+/// Diversity reranking: cap at most `DIVERSITY_MAX_PER_GENRE` (3) items sharing
+/// the same primary genre within the top `DIVERSITY_WINDOW` (12) slots.
+fn diversify_top_window(sorted: Vec<ScoredCandidate>) -> Vec<RecommendationItem> {
+    let mut top: Vec<RecommendationItem> = Vec::with_capacity(sorted.len());
+    let mut deferred: Vec<RecommendationItem> = Vec::new();
+    let mut genre_counts: HashMap<String, usize> = HashMap::new();
+
+    for sc in sorted {
+        if top.len() < DIVERSITY_WINDOW {
+            if let Some(ref pg) = sc.primary_genre {
+                let key = pg.to_ascii_lowercase();
+                let count = genre_counts
+                    .entry(key)
+                    .or_insert(0);
+                if *count >= DIVERSITY_MAX_PER_GENRE {
+                    deferred.push(sc.item);
+                    continue;
+                }
+                *count += 1;
+            }
+            top.push(sc.item);
+        } else {
+            deferred.push(sc.item);
+        }
+    }
+    top.extend(deferred);
+    top
 }
 
-async fn compute_recommendations(
+struct V2Context {
+    seeds: Vec<SeedItem>,
+    /// Lowercase tag -> (display_name, raw_signed_weight, idf_weighted_score)
+    tag_profile: HashMap<String, (String, f64, f64)>,
+    top_genres: Vec<String>,
+    total_pos_genre_weight: f64,
+    person_affinities: HashMap<Uuid, PersonAffinity>,
+    candidates: Vec<CandidateData>,
+}
+
+async fn load_v2_context(
     db: &SqlitePool,
     user_id: Uuid,
-    limit: usize,
-) -> DbResult<RecommendationsResponse> {
-    let profile_rows: Vec<ProfileRow> = sqlx::query_as(
-        "SELECT mt.tag AS tag, m.id AS media_id, ums.play_count AS play_count, \
-                ums.favorite AS favorite \
+    kind_filter: Option<db::MediaKind>,
+) -> DbResult<V2Context> {
+    // 1. Direct user_media_state rows for movies & series.
+    let direct_rows: Vec<SeedStateRow> = sqlx::query_as(
+        "SELECT m.id AS media_id, m.title AS title, m.kind AS kind, m.runtime AS runtime, \
+                ums.play_count AS play_count, ums.playback_position AS playback_position, \
+                ums.favorite AS favorite, ums.ignored AS ignored, \
+                CAST(julianday('now') - julianday(COALESCE(ums.last_played_at, ums.played_at)) AS REAL) AS age_days, \
+                CAST(julianday('now') - julianday(ums.last_played_at) AS REAL) AS last_played_age_days \
          FROM user_media_state ums \
          JOIN media m ON m.id = ums.media_id \
-         JOIN media_tags mt ON (mt.media_id = m.id \
-              OR (m.kind = 'episode' AND mt.media_id = m.grandparent_id)) \
-         WHERE ums.user_id = ?1 AND ums.ignored = 0 \
-           AND (ums.play_count > 0 OR ums.favorite = 1) \
-           AND m.kind IN ('movie', 'episode', 'series')",
+         WHERE ums.user_id = ?1 AND m.kind IN ('movie', 'series') \
+           AND (ums.play_count > 0 OR ums.playback_position > 0 OR ums.favorite = 1 OR ums.ignored = 1)",
     )
     .bind(user_id)
     .fetch_all(db)
     .await?;
-    let profile = build_taste_profile(&profile_rows);
 
-    // Unwatched, not ignored, not already favorited, enabled movies and series.
-    // A series also counts as watched once any of its episodes has been
-    // played. Genre matches are pulled in first, then the best rated, up to
-    // the candidate pool.
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-        "WITH cand AS (\
-           SELECT m.id AS id, m.title AS title, m.kind AS kind, \
-                  m.rating_audience AS rating, \
-                  CAST(strftime('%Y', m.released_at) AS INTEGER) AS year \
-           FROM media m \
-           WHERE m.kind IN ('movie', 'series') AND m.enabled = 1 \
-             AND NOT EXISTS (SELECT 1 FROM user_media_state u \
-                  WHERE u.media_id = m.id AND u.user_id = ",
-    );
-    qb.push_bind(user_id);
-    qb.push(
-        " AND (u.play_count > 0 OR u.ignored = 1 OR u.favorite = 1)) \
-             AND NOT EXISTS (SELECT 1 FROM user_media_state u2 \
-                  JOIN media e ON e.id = u2.media_id \
-                  WHERE u2.user_id = ",
-    );
-    qb.push_bind(user_id);
-    qb.push(
-        " AND e.kind = 'episode' AND e.grandparent_id = m.id AND u2.play_count > 0) \
-           ORDER BY (SELECT COUNT(*) FROM media_tags g WHERE g.media_id = m.id \
-                     AND g.tag IN (",
-    );
-    if profile.is_empty() {
-        qb.push("NULL");
-    } else {
-        let mut sep = qb.separated(", ");
-        for (name, _) in &profile {
-            sep.push_bind(name.clone());
+    // 2. Episode-level signals rolled up to their parent series.
+    let ep_rows: Vec<EpisodeSignalRow> = sqlx::query_as(
+        "SELECT s.id AS series_id, s.title AS series_title, \
+                SUM(CASE WHEN ums.play_count > 0 THEN 1 ELSE 0 END) AS watched_episodes, \
+                MIN(CASE WHEN COALESCE(ums.last_played_at, ums.played_at) IS NOT NULL \
+                    THEN CAST(julianday('now') - julianday(COALESCE(ums.last_played_at, ums.played_at)) AS REAL) \
+                    END) AS min_age_days, \
+                SUM(CASE WHEN ums.play_count = 0 AND ums.playback_position > 0 \
+                    AND e.runtime > 0 AND ums.playback_position * 2 < e.runtime \
+                    AND ums.last_played_at IS NOT NULL \
+                    AND (julianday('now') - julianday(ums.last_played_at)) > 14.0 \
+                    THEN 1 ELSE 0 END) AS abandoned_episodes \
+         FROM user_media_state ums \
+         JOIN media e ON e.id = ums.media_id AND e.kind = 'episode' \
+         JOIN media s ON s.id = e.grandparent_id AND s.kind = 'series' \
+         WHERE ums.user_id = ?1 \
+           AND (ums.play_count > 0 OR ums.playback_position > 0) \
+         GROUP BY s.id, s.title",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+
+    let mut ep_map: HashMap<Uuid, EpisodeSignalRow> = ep_rows
+        .into_iter()
+        .map(|r| (r.series_id, r))
+        .collect();
+
+    let mut seeds: Vec<SeedItem> = Vec::new();
+    let mut seen_seed_ids: HashSet<Uuid> = HashSet::new();
+
+    for r in direct_rows {
+        seen_seed_ids.insert(r.media_id);
+        let signal = match r.kind {
+            db::MediaKind::Movie => compute_movie_signal(
+                r.play_count,
+                r.playback_position,
+                r.runtime,
+                r.favorite,
+                r.ignored,
+                r.age_days,
+                r.last_played_age_days,
+            ),
+            db::MediaKind::Series => {
+                let ep = ep_map.remove(&r.media_id);
+                let watched_eps = ep
+                    .as_ref()
+                    .map_or(0, |e| e.watched_episodes);
+                let ep_abandoned = ep
+                    .as_ref()
+                    .is_some_and(|e| e.abandoned_episodes > 0);
+                let self_abandoned = r.play_count == 0
+                    && r.playback_position > 0
+                    && r.runtime
+                        .is_some_and(|rt| {
+                            rt > 0
+                                && r.playback_position
+                                    .saturating_mul(2)
+                                    < rt
+                        })
+                    && r.last_played_age_days
+                        .is_some_and(|d| d > 14.0);
+                let age = match (r.age_days, ep.and_then(|e| e.min_age_days)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                compute_series_signal(
+                    watched_eps,
+                    r.play_count,
+                    r.favorite,
+                    r.ignored,
+                    ep_abandoned || self_abandoned,
+                    age,
+                )
+            }
+            _ => 0.0,
+        };
+        if signal.abs() > f64::EPSILON {
+            seeds.push(SeedItem {
+                id: r.media_id,
+                title: r.title,
+                kind: r.kind,
+                signal,
+                favorite: r.favorite,
+                genres: Vec::new(),
+                people: Vec::new(),
+            });
         }
     }
-    qb.push(
-        ")) DESC, COALESCE(m.rating_audience, 0) DESC, m.title COLLATE NOCASE, m.id \
-           LIMIT ",
-    );
-    qb.push_bind(CANDIDATE_POOL);
-    qb.push(
-        ") SELECT cand.id AS id, cand.title AS title, cand.kind AS kind, \
-                  cand.rating AS rating, cand.year AS year, mt.tag AS tag \
-           FROM cand LEFT JOIN media_tags mt ON mt.media_id = cand.id",
-    );
-    let rows: Vec<CandidateRow> = qb
-        .build_query_as()
-        .fetch_all(db)
-        .await?;
 
-    // Group the (candidate, tag) rows back into one entry per candidate.
-    struct Candidate {
-        id: Uuid,
-        title: String,
-        kind: db::MediaKind,
-        rating: Option<f64>,
-        year: Option<i64>,
-        genres: Vec<String>,
-    }
-    let mut order: Vec<Candidate> = Vec::new();
-    let mut index: HashMap<Uuid, usize> = HashMap::new();
-    for r in rows {
-        let i = *index
-            .entry(r.id)
-            .or_insert_with(|| {
-                order.push(Candidate {
-                    id: r.id,
-                    title: r
-                        .title
-                        .clone(),
-                    kind: r
-                        .kind
-                        .clone(),
-                    rating: r.rating,
-                    year: r.year,
-                    genres: Vec::new(),
-                });
-                order.len() - 1
+    // Series that only have episode signals and no direct series user_media_state row.
+    for (series_id, ep) in ep_map {
+        if seen_seed_ids.contains(&series_id) {
+            continue;
+        }
+        let signal = compute_series_signal(
+            ep.watched_episodes,
+            0,
+            false,
+            false,
+            ep.abandoned_episodes > 0,
+            ep.min_age_days,
+        );
+        if signal.abs() > f64::EPSILON {
+            seeds.push(SeedItem {
+                id: series_id,
+                title: ep.series_title,
+                kind: db::MediaKind::Series,
+                signal,
+                favorite: false,
+                genres: Vec::new(),
+                people: Vec::new(),
             });
-        if let Some(tag) = r.tag {
-            let tag = tag
-                .trim()
-                .to_string();
-            if !is_internal_tag(&tag)
-                && !order[i]
+        }
+    }
+
+    // 3. Load tags for all seeds.
+    if !seeds.is_empty() {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT media_id, tag FROM media_tags WHERE media_id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for s in &seeds {
+                sep.push_bind(s.id);
+            }
+        }
+        qb.push(")");
+        let seed_tags: Vec<MediaTagPair> = qb
+            .build_query_as()
+            .fetch_all(db)
+            .await?;
+        let seed_idx: HashMap<Uuid, usize> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        for pair in seed_tags {
+            let tag = pair
+                .tag
+                .trim();
+            if is_internal_tag(tag) {
+                continue;
+            }
+            if let Some(&i) = seed_idx.get(&pair.media_id) {
+                if !seeds[i]
                     .genres
                     .iter()
-                    .any(|g| g.eq_ignore_ascii_case(&tag))
-            {
-                order[i]
-                    .genres
-                    .push(tag);
+                    .any(|g| g.eq_ignore_ascii_case(tag))
+                {
+                    seeds[i]
+                        .genres
+                        .push(tag.to_string());
+                }
             }
         }
     }
 
-    let mut items: Vec<RecommendationItem> = order
+    // 4. Library-wide IDF for tags across enabled movies & series.
+    let total_docs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media WHERE kind IN ('movie', 'series') AND enabled = 1",
+    )
+    .fetch_one(db)
+    .await?;
+    let total_docs_f = (total_docs.max(1)) as f64;
+
+    let df_rows: Vec<TagDfRow> = sqlx::query_as(
+        "SELECT LOWER(TRIM(mt.tag)) AS tag, COUNT(DISTINCT mt.media_id) AS df \
+         FROM media_tags mt \
+         JOIN media m ON m.id = mt.media_id \
+         WHERE m.kind IN ('movie', 'series') AND m.enabled = 1 \
+         GROUP BY LOWER(TRIM(mt.tag))",
+    )
+    .fetch_all(db)
+    .await?;
+    let df_map: HashMap<String, f64> = df_rows
         .into_iter()
-        .map(|mut c| {
-            c.genres
-                .sort_by_key(|g| g.to_lowercase());
-            let (score, matched) = score_candidate(&c.genres, c.rating, &profile);
-            let match_reason = if !matched.is_empty() {
-                format!(
-                    "Because you like {}",
-                    matched
-                        .iter()
-                        .take(3)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            } else if let Some(r) = c
-                .rating
-                .filter(|r| *r > 0.0)
-            {
-                format!("Highly rated by audiences ({r:.1}/10)")
-            } else {
-                "Popular pick".to_string()
-            };
-            c.genres
-                .truncate(8);
-            RecommendationItem {
-                id: c.id,
-                title: c.title,
-                kind: c.kind,
-                year: c.year,
-                rating: c.rating,
-                genres: c.genres,
-                match_reason,
-                score,
-            }
-        })
+        .map(|r| (r.tag, r.df as f64))
         .collect();
-    items.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
+
+    // Build signed IDF-weighted tag profile.
+    let mut raw_tags: HashMap<String, (String, f64)> = HashMap::new();
+    for s in &seeds {
+        for g in &s.genres {
+            let key = g.to_ascii_lowercase();
+            let entry = raw_tags
+                .entry(key)
+                .or_insert_with(|| (g.clone(), 0.0));
+            entry.1 += s.signal;
+        }
+    }
+    let mut tag_profile: HashMap<String, (String, f64, f64)> =
+        HashMap::with_capacity(raw_tags.len());
+    for (key, (display, raw_w)) in raw_tags {
+        let df = df_map
+            .get(&key)
+            .copied()
+            .unwrap_or(0.0);
+        let idf = tag_idf(total_docs_f, df);
+        tag_profile.insert(key, (display, raw_w, raw_w * idf));
+    }
+
+    let mut pos_genres: Vec<(String, f64, f64)> = tag_profile
+        .values()
+        .filter(|(_, raw_w, _)| *raw_w > 0.0)
+        .cloned()
+        .collect();
+    pos_genres.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
             .then_with(|| {
-                b.rating
-                    .unwrap_or(0.0)
-                    .total_cmp(
-                        &a.rating
-                            .unwrap_or(0.0),
-                    )
+                b.2.total_cmp(&a.2)
             })
+            .then_with(|| {
+                a.0.to_lowercase()
+                    .cmp(&b.0.to_lowercase())
+            })
+    });
+    pos_genres.truncate(PROFILE_GENRES);
+    let total_pos_genre_weight: f64 = pos_genres
+        .iter()
+        .map(|(_, _, idf_w)| *idf_w)
+        .sum();
+    let top_genres: Vec<String> = pos_genres
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+
+    // 5. Sort seeds strongest-positive first, then load directors & top cast for top positive seeds.
+    seeds.sort_by(|a, b| {
+        b.signal
+            .total_cmp(&a.signal)
             .then_with(|| {
                 a.title
                     .to_lowercase()
@@ -989,13 +1371,554 @@ async fn compute_recommendations(
             })
             .then(a.id.cmp(&b.id))
     });
+
+    let top_pos_seed_ids: Vec<Uuid> = seeds
+        .iter()
+        .filter(|s| s.signal > 0.0)
+        .take(MAX_TOP_SEEDS)
+        .map(|s| s.id)
+        .collect();
+
+    let mut person_affinities: HashMap<Uuid, PersonAffinity> = HashMap::new();
+    if !top_pos_seed_ids.is_empty() {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT mr.left_media_id AS media_id, mr.right_media_id AS person_id, \
+                    p.title AS person_name, LOWER(COALESCE(mr.role, '')) AS role \
+             FROM media_relations mr \
+             JOIN media p ON p.id = mr.right_media_id \
+             WHERE mr.left_media_id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for id in &top_pos_seed_ids {
+                sep.push_bind(*id);
+            }
+        }
+        qb.push(
+            ") AND LOWER(COALESCE(mr.role, '')) IN ('director', 'actor', 'cast') \
+             ORDER BY mr.left_media_id, COALESCE(mr.weight, 999) ASC",
+        );
+        let rel_rows: Vec<PersonRelRow> = qb
+            .build_query_as()
+            .fetch_all(db)
+            .await?;
+
+        let seed_idx: HashMap<Uuid, usize> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        let mut actor_counts: HashMap<Uuid, usize> = HashMap::new();
+        for r in rel_rows {
+            let Some((rw, is_dir)) = role_weight(&r.role) else {
+                continue;
+            };
+            if !is_dir {
+                let count = actor_counts
+                    .entry(r.media_id)
+                    .or_insert(0);
+                if *count >= 5 {
+                    continue;
+                }
+                *count += 1;
+            }
+            if let Some(&idx) = seed_idx.get(&r.media_id) {
+                let signal = seeds[idx].signal;
+                seeds[idx]
+                    .people
+                    .push((
+                        r.person_id,
+                        r.person_name
+                            .clone(),
+                        rw,
+                    ));
+                let entry = person_affinities
+                    .entry(r.person_id)
+                    .or_insert_with(|| PersonAffinity {
+                        name: r.person_name,
+                        is_director: is_dir,
+                        weight: 0.0,
+                    });
+                entry.is_director |= is_dir;
+                entry.weight += signal * rw;
+            }
+        }
+    }
+
+    // 6. Query candidate pool (unwatched, not ignored, not favorited, enabled movies/series).
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "WITH cand AS (\
+           SELECT m.id AS id, m.title AS title, m.kind AS kind, \
+                  m.rating_audience AS rating, \
+                  CAST(strftime('%Y', m.released_at) AS INTEGER) AS year, \
+                  (m.streams_refreshed_at IS NOT NULL \
+                   OR EXISTS (SELECT 1 FROM media s \
+                              WHERE (s.parent_id = m.id OR s.grandparent_id = m.id) \
+                                AND s.kind = 'stream')) AS ready_to_play \
+           FROM media m \
+           WHERE m.enabled = 1 AND ",
+    );
+    match kind_filter {
+        Some(k) => {
+            qb.push("m.kind = ");
+            qb.push_bind(k);
+        }
+        None => {
+            qb.push("m.kind IN ('movie', 'series')");
+        }
+    }
+    qb.push(
+        " AND NOT EXISTS (SELECT 1 FROM user_media_state u \
+               WHERE u.media_id = m.id AND u.user_id = ",
+    );
+    qb.push_bind(user_id);
+    qb.push(
+        " AND (u.play_count > 0 OR u.ignored = 1 OR u.favorite = 1)) \
+          AND NOT EXISTS (SELECT 1 FROM user_media_state u2 \
+               JOIN media e ON e.id = u2.media_id \
+               WHERE u2.user_id = ",
+    );
+    qb.push_bind(user_id);
+    qb.push(
+        " AND e.kind = 'episode' AND e.grandparent_id = m.id AND u2.play_count > 0) \
+        ORDER BY (SELECT COUNT(*) FROM media_tags g WHERE g.media_id = m.id \
+                  AND g.tag IN (",
+    );
+    if top_genres.is_empty() {
+        qb.push("NULL");
+    } else {
+        let mut sep = qb.separated(", ");
+        for name in &top_genres {
+            sep.push_bind(name.clone());
+        }
+    }
+    qb.push(
+        ")) DESC, COALESCE(m.rating_audience, 0) DESC, m.title COLLATE NOCASE, m.id \
+        LIMIT ",
+    );
+    qb.push_bind(CANDIDATE_POOL);
+    qb.push(
+        ") SELECT cand.id AS id, cand.title AS title, cand.kind AS kind, \
+                  cand.rating AS rating, cand.year AS year, \
+                  cand.ready_to_play AS ready_to_play, mt.tag AS tag \
+           FROM cand LEFT JOIN media_tags mt ON mt.media_id = cand.id",
+    );
+    let rows: Vec<CandidateRow> = qb
+        .build_query_as()
+        .fetch_all(db)
+        .await?;
+
+    let mut candidates: Vec<CandidateData> = Vec::new();
+    let mut cand_idx: HashMap<Uuid, usize> = HashMap::new();
+    for r in rows {
+        let i = *cand_idx
+            .entry(r.id)
+            .or_insert_with(|| {
+                candidates.push(CandidateData {
+                    id: r.id,
+                    title: r
+                        .title
+                        .clone(),
+                    kind: r
+                        .kind
+                        .clone(),
+                    rating: r.rating,
+                    year: r.year,
+                    ready_to_play: r.ready_to_play,
+                    genres: Vec::new(),
+                    people: Vec::new(),
+                });
+                candidates.len() - 1
+            });
+        if let Some(tag) = r.tag {
+            let tag = tag
+                .trim()
+                .to_string();
+            if !is_internal_tag(&tag)
+                && !candidates[i]
+                    .genres
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&tag))
+            {
+                candidates[i]
+                    .genres
+                    .push(tag);
+            }
+        }
+    }
+
+    for c in &mut candidates {
+        c.genres
+            .sort_by_key(|g| g.to_lowercase());
+    }
+
+    // 7. Load matching director/cast relations for candidates if user has person affinities.
+    if !candidates.is_empty() && !person_affinities.is_empty() {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT mr.left_media_id AS media_id, mr.right_media_id AS person_id, \
+                    p.title AS person_name, LOWER(COALESCE(mr.role, '')) AS role \
+             FROM media_relations mr \
+             JOIN media p ON p.id = mr.right_media_id \
+             WHERE mr.right_media_id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for pid in person_affinities.keys() {
+                sep.push_bind(*pid);
+            }
+        }
+        qb.push(") AND mr.left_media_id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for c in &candidates {
+                sep.push_bind(c.id);
+            }
+        }
+        qb.push(") AND LOWER(COALESCE(mr.role, '')) IN ('director', 'actor', 'cast')");
+        let cand_rels: Vec<PersonRelRow> = qb
+            .build_query_as()
+            .fetch_all(db)
+            .await?;
+
+        for r in cand_rels {
+            let Some((rw, _)) = role_weight(&r.role) else {
+                continue;
+            };
+            if let Some(&i) = cand_idx.get(&r.media_id) {
+                if !candidates[i]
+                    .people
+                    .iter()
+                    .any(|(pid, _, _)| *pid == r.person_id)
+                {
+                    candidates[i]
+                        .people
+                        .push((r.person_id, r.person_name, rw));
+                }
+            }
+        }
+    }
+
+    Ok(V2Context {
+        seeds,
+        tag_profile,
+        top_genres,
+        total_pos_genre_weight,
+        person_affinities,
+        candidates,
+    })
+}
+
+fn score_v2_candidate(c: &CandidateData, ctx: &V2Context) -> ScoredCandidate {
+    let mut matched_pos: Vec<(String, f64, f64)> = Vec::new();
+    let mut neg_sum = 0.0_f64;
+
+    for g in &c.genres {
+        let key = g.to_ascii_lowercase();
+        if let Some((display, raw_w, idf_w)) = ctx
+            .tag_profile
+            .get(&key)
+        {
+            if *idf_w > 0.0 {
+                matched_pos.push((display.clone(), *raw_w, *idf_w));
+            } else if *idf_w < 0.0 {
+                neg_sum += *idf_w;
+            }
+        }
+    }
+    matched_pos.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                b.2.total_cmp(&a.2)
+            })
+    });
+
+    let pos_sum: f64 = matched_pos
+        .iter()
+        .map(|(_, _, idf_w)| *idf_w)
+        .sum();
+    let genre_points = if !matched_pos.is_empty() && ctx.total_pos_genre_weight > 0.0 {
+        10.0 + 70.0 * (pos_sum / ctx.total_pos_genre_weight).min(1.0)
+    } else {
+        0.0
+    };
+    let neg_penalty = neg_sum * 15.0;
+
+    // Person affinity (directors & top cast).
+    let mut matched_people: Vec<(&str, bool, f64)> = Vec::new();
+    for (pid, _, cand_rw) in &c.people {
+        if let Some(aff) = ctx
+            .person_affinities
+            .get(pid)
+        {
+            let contrib = aff.weight * (*cand_rw / DIRECTOR_ROLE_WEIGHT);
+            matched_people.push((
+                aff.name
+                    .as_str(),
+                aff.is_director,
+                contrib,
+            ));
+        }
+    }
+    matched_people.sort_by(|a, b| {
+        b.2.total_cmp(&a.2)
+    });
+    let person_points = (matched_people
+        .iter()
+        .map(|p| p.2)
+        .sum::<f64>()
+        * 6.0)
+        .min(25.0);
+
+    // Bayesian shrunk rating (0.0..=1.0).
+    let rating_points = bayesian_rating(c.rating).map_or(0.0, |sr| sr / 10.0);
+
+    // Stream availability boost.
+    let ready_boost = if c.ready_to_play {
+        READY_TO_PLAY_BOOST
+    } else {
+        0.0
+    };
+
+    let score = round2(
+        genre_points + neg_penalty + person_points + rating_points + ready_boost,
+    );
+
+    let match_reason = if !matched_pos.is_empty() {
+        format!(
+            "Because you like {}",
+            matched_pos
+                .iter()
+                .take(3)
+                .map(|(n, _, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else if let Some((name, is_dir, _)) = matched_people.first() {
+        if *is_dir {
+            format!("Directed by {name}")
+        } else {
+            format!("Starring {name}")
+        }
+    } else if let Some(r) = c
+        .rating
+        .filter(|r| *r > 0.0)
+    {
+        format!("Highly rated by audiences ({r:.1}/10)")
+    } else {
+        "Popular pick".to_string()
+    };
+
+    let primary_genre = matched_pos
+        .first()
+        .map(|(n, _, _)| n.clone())
+        .or_else(|| {
+            c.genres
+                .first()
+                .cloned()
+        });
+
+    let mut genres = c
+        .genres
+        .clone();
+    genres.truncate(8);
+
+    ScoredCandidate {
+        item: RecommendationItem {
+            id: c.id,
+            title: c
+                .title
+                .clone(),
+            kind: c
+                .kind
+                .clone(),
+            year: c.year,
+            rating: c.rating,
+            genres,
+            match_reason,
+            score,
+            ready_to_play: c.ready_to_play,
+        },
+        primary_genre,
+    }
+}
+
+fn sort_scored(items: &mut [ScoredCandidate]) {
+    items.sort_by(|a, b| {
+        b.item
+            .score
+            .total_cmp(
+                &a.item
+                    .score,
+            )
+            .then_with(|| {
+                b.item
+                    .rating
+                    .unwrap_or(0.0)
+                    .total_cmp(
+                        &a.item
+                            .rating
+                            .unwrap_or(0.0),
+                    )
+            })
+            .then_with(|| {
+                a.item
+                    .title
+                    .to_lowercase()
+                    .cmp(
+                        &b.item
+                            .title
+                            .to_lowercase(),
+                    )
+            })
+            .then(
+                a.item
+                    .id
+                    .cmp(
+                        &b.item
+                            .id,
+                    ),
+            )
+    });
+}
+
+fn score_for_seed(
+    c: &CandidateData,
+    seed: &SeedItem,
+    ctx: &V2Context,
+) -> Option<ScoredCandidate> {
+    let mut shared_genres: Vec<String> = Vec::new();
+    let mut genre_score = 0.0_f64;
+    for g in &c.genres {
+        if seed
+            .genres
+            .iter()
+            .any(|sg| sg.eq_ignore_ascii_case(g))
+        {
+            shared_genres.push(g.clone());
+            let w = ctx
+                .tag_profile
+                .get(&g.to_ascii_lowercase())
+                .map_or(1.0, |(_, _, idf_w)| {
+                    idf_w
+                        .abs()
+                        .max(1.0)
+                });
+            genre_score += w * 10.0;
+        }
+    }
+
+    let mut person_score = 0.0_f64;
+    let mut shared_person: Option<String> = None;
+    for (pid, pname, cand_rw) in &c.people {
+        if let Some((_, _, seed_rw)) = seed
+            .people
+            .iter()
+            .find(|(spid, _, _)| spid == pid)
+        {
+            person_score += seed_rw * cand_rw * 4.0;
+            if shared_person.is_none() {
+                shared_person = Some(pname.clone());
+            }
+        }
+    }
+
+    if shared_genres.is_empty() && shared_person.is_none() {
+        return None;
+    }
+
+    let rating_points = bayesian_rating(c.rating).map_or(0.0, |sr| sr / 10.0);
+    let ready_boost = if c.ready_to_play {
+        READY_TO_PLAY_BOOST
+    } else {
+        0.0
+    };
+    let score = round2(genre_score + person_score + rating_points + ready_boost);
+
+    let match_reason = if let Some(p) = shared_person {
+        format!("Similar to {} (shares {})", seed.title, p)
+    } else {
+        format!(
+            "Similar to {} ({})",
+            seed.title,
+            shared_genres
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+
+    let primary_genre = shared_genres
+        .first()
+        .cloned()
+        .or_else(|| {
+            c.genres
+                .first()
+                .cloned()
+        });
+
+    let mut genres = c
+        .genres
+        .clone();
+    genres.truncate(8);
+
+    Some(ScoredCandidate {
+        item: RecommendationItem {
+            id: c.id,
+            title: c
+                .title
+                .clone(),
+            kind: c
+                .kind
+                .clone(),
+            year: c.year,
+            rating: c.rating,
+            genres,
+            match_reason,
+            score,
+            ready_to_play: c.ready_to_play,
+        },
+        primary_genre,
+    })
+}
+
+pub(crate) async fn compute_recommendations(
+    db: &SqlitePool,
+    user_id: Uuid,
+    limit: usize,
+    mood: Option<RecommendationMood>,
+) -> DbResult<RecommendationsResponse> {
+    let ctx = load_v2_context(db, user_id, None).await?;
+
+    let mut scored: Vec<ScoredCandidate> = ctx
+        .candidates
+        .iter()
+        .filter(|c| mood.is_none_or(|m| m.matches_genres(&c.genres)))
+        .map(|c| score_v2_candidate(c, &ctx))
+        .collect();
+    sort_scored(&mut scored);
+
+    let mut items = diversify_top_window(scored);
     items.truncate(limit);
 
-    let top_genres: Vec<String> = profile
-        .iter()
-        .map(|(n, _)| n.clone())
-        .collect();
-    let reason = if top_genres.is_empty() {
+    let top_genres = ctx.top_genres;
+    let reason = if let Some(m) = mood {
+        if top_genres.is_empty() {
+            format!("{} picks for you", m.label())
+        } else {
+            format!(
+                "{} picks tailored to your taste ({})",
+                m.label(),
+                top_genres
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    } else if top_genres.is_empty() {
         "Popular picks while we learn your taste".to_string()
     } else {
         format!(
@@ -1008,6 +1931,7 @@ async fn compute_recommendations(
                 .join(", ")
         )
     };
+
     Ok(RecommendationsResponse {
         reason,
         top_genres,
@@ -1015,8 +1939,161 @@ async fn compute_recommendations(
     })
 }
 
-/// Unwatched movies and series ranked by overlap with the user's watched and
-/// favorited genres, audience rating breaking ties.
+pub(crate) async fn compute_recommendation_shelves(
+    db: &SqlitePool,
+    user_id: Uuid,
+    shelf_limit: usize,
+) -> DbResult<RecommendationShelvesResponse> {
+    let ctx = load_v2_context(db, user_id, None).await?;
+
+    let mut scored: Vec<ScoredCandidate> = ctx
+        .candidates
+        .iter()
+        .map(|c| score_v2_candidate(c, &ctx))
+        .collect();
+    sort_scored(&mut scored);
+    let diversified = diversify_top_window(scored);
+
+    let top_picks: Vec<RecommendationItem> = diversified
+        .iter()
+        .take(shelf_limit)
+        .cloned()
+        .collect();
+    let top_pick_ids: HashSet<Uuid> = top_picks
+        .iter()
+        .map(|i| i.id)
+        .collect();
+
+    let top_subtitle = if ctx
+        .top_genres
+        .is_empty()
+    {
+        "Popular picks while we learn your taste".to_string()
+    } else {
+        format!(
+            "Based on your taste in {}",
+            ctx.top_genres
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+
+    let mut shelves = Vec::new();
+    shelves.push(RecommendationShelf {
+        key: "top-picks".to_string(),
+        title: "Top Picks for You".to_string(),
+        subtitle: top_subtitle,
+        items: top_picks,
+    });
+
+    // Up to 2 "Because you liked <Seed Title>" shelves for strongest positive seeds.
+    let mut seed_shelves_added = 0usize;
+    for seed in ctx
+        .seeds
+        .iter()
+        .filter(|s| s.signal > 0.0)
+    {
+        if seed_shelves_added >= 2 {
+            break;
+        }
+        let mut seed_scored: Vec<ScoredCandidate> = ctx
+            .candidates
+            .iter()
+            .filter_map(|c| score_for_seed(c, seed, &ctx))
+            .collect();
+        if seed_scored.is_empty() {
+            continue;
+        }
+        sort_scored(&mut seed_scored);
+        let mut seed_items = diversify_top_window(seed_scored);
+        seed_items.truncate(shelf_limit);
+
+        shelves.push(RecommendationShelf {
+            key: format!("because-you-liked-{}", seed.id),
+            title: format!("Because you liked {}", seed.title),
+            subtitle: format!("Matched on genres and talent from {}", seed.title),
+            items: seed_items,
+        });
+        seed_shelves_added += 1;
+    }
+
+    // Hidden Gems: candidates with rating >= 7.2 not already in Top Picks.
+    let hidden_gems: Vec<RecommendationItem> = diversified
+        .into_iter()
+        .filter(|item| {
+            !top_pick_ids.contains(&item.id)
+                && item
+                    .rating
+                    .is_some_and(|r| r.is_finite() && r >= HIDDEN_GEM_MIN_RATING)
+        })
+        .take(shelf_limit)
+        .collect();
+    if !hidden_gems.is_empty() {
+        shelves.push(RecommendationShelf {
+            key: "hidden-gems".to_string(),
+            title: "Hidden Gems".to_string(),
+            subtitle: "Critically acclaimed picks you haven't watched yet".to_string(),
+            items: hidden_gems,
+        });
+    }
+
+    Ok(RecommendationShelvesResponse { shelves })
+}
+
+/// Movie-only V2 seed recommendations for wiring into Jellyfin's
+/// `GET /Movies/Recommendations`.
+pub(crate) async fn compute_movie_seed_recommendations(
+    db: &SqlitePool,
+    user_id: Uuid,
+    category_limit: usize,
+    item_limit: usize,
+) -> DbResult<Vec<MovieSeedRecommendation>> {
+    let ctx = load_v2_context(db, user_id, Some(db::MediaKind::Movie)).await?;
+    let mut results = Vec::new();
+
+    for seed in ctx
+        .seeds
+        .iter()
+        .filter(|s| s.signal > 0.0 && s.kind == db::MediaKind::Movie)
+    {
+        if results.len() >= category_limit {
+            break;
+        }
+        let mut seed_scored: Vec<ScoredCandidate> = ctx
+            .candidates
+            .iter()
+            .filter_map(|c| score_for_seed(c, seed, &ctx))
+            .collect();
+        if seed_scored.is_empty() {
+            continue;
+        }
+        sort_scored(&mut seed_scored);
+        let item_ids: Vec<Uuid> = diversify_top_window(seed_scored)
+            .into_iter()
+            .take(item_limit)
+            .map(|i| i.id)
+            .collect();
+        if !item_ids.is_empty() {
+            results.push(MovieSeedRecommendation {
+                seed_id: seed.id,
+                seed_title: seed
+                    .title
+                    .clone(),
+                favorite: seed.favorite,
+                item_ids,
+            });
+        }
+    }
+
+    Ok(results)
+}
+
+/// Unwatched movies and series ranked by V2 signed taste profile, IDF-weighted
+/// genres, director/cast affinity, Bayesian rating, stream readiness, and
+/// diversity reranking. Supports optional `?mood=<slug>`.
 #[get("/remux/users/{user_id}/recommendations")]
 pub async fn remux_user_recommendations(
     State(state): State<AppState>,
@@ -1025,12 +2102,40 @@ pub async fn remux_user_recommendations(
     Query(q): Query<RecommendationsQuery>,
 ) -> Result<impl IntoResponse> {
     authorize(&session, user_id)?;
+    let mood = parse_optional_mood(
+        q.mood
+            .as_deref(),
+    )?;
     let limit = clamp_limit(
         q.limit,
         RECOMMENDATIONS_DEFAULT_LIMIT,
         RECOMMENDATIONS_MAX_LIMIT,
     ) as usize;
     let resp = compute_recommendations(
+        &state
+            .ctx
+            .db,
+        user_id,
+        limit,
+        mood,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+/// Multi-row personalized recommendation shelves: Top Picks, up to 2 "Because
+/// you liked <Title>" rows, and Hidden Gems.
+#[get("/remux/users/{user_id}/recommendations/shelves")]
+pub async fn remux_user_recommendation_shelves(
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    Path(user_id): Path<Uuid>,
+    Query(q): Query<RecommendationShelvesQuery>,
+) -> Result<impl IntoResponse> {
+    authorize(&session, user_id)?;
+    let limit =
+        clamp_limit(q.limit, SHELF_DEFAULT_LIMIT, RECOMMENDATIONS_MAX_LIMIT) as usize;
+    let resp = compute_recommendation_shelves(
         &state
             .ctx
             .db,
@@ -2123,7 +3228,7 @@ mod tests {
         )
         .await;
 
-        let r = compute_recommendations(&db, user, 20)
+        let r = compute_recommendations(&db, user, 20, None)
             .await
             .unwrap();
 
@@ -2195,7 +3300,7 @@ mod tests {
         );
 
         // limit is honoured
-        let two = compute_recommendations(&db, user, 2)
+        let two = compute_recommendations(&db, user, 2, None)
             .await
             .unwrap();
         assert_eq!(
@@ -2232,7 +3337,7 @@ mod tests {
         add_tags(&db, a, &["Comedy"]).await;
         add_tags(&db, b, &["Drama"]).await;
 
-        let r = compute_recommendations(&db, user, 20)
+        let r = compute_recommendations(&db, user, 20, None)
             .await
             .unwrap();
         assert!(
@@ -2249,5 +3354,440 @@ mod tests {
             })
             .collect();
         assert_eq!(titles, ["Best", "Mid"]);
+    }
+
+    // ---- V2 Recommendation Engine unit + integration tests ----
+
+    #[test]
+    fn v2_signed_signals_and_recency_decay() {
+        // Completed movie once vs rewatched
+        let once =
+            compute_movie_signal(1, 0, Some(7200), false, false, Some(0.0), Some(0.0));
+        let rewatch =
+            compute_movie_signal(2, 0, Some(7200), false, false, Some(0.0), Some(0.0));
+        assert!((once - 0.7).abs() < 1e-9);
+        assert!((rewatch - 0.9).abs() < 1e-9);
+
+        // Favorite adds +0.6, capped at 1.0
+        let fav_rewatch =
+            compute_movie_signal(2, 0, Some(7200), true, false, Some(0.0), Some(0.0));
+        assert!((fav_rewatch - 1.0).abs() < 1e-9);
+
+        // Abandoned early (>14 days ago, <50% runtime)
+        let abandoned = compute_movie_signal(
+            0,
+            1000,
+            Some(7200),
+            false,
+            false,
+            Some(20.0),
+            Some(20.0),
+        );
+        assert!((abandoned - (-0.4)).abs() < 1e-9);
+
+        // Recent half-watched (<= 14 days ago) is NOT abandoned
+        let recent_wip = compute_movie_signal(
+            0,
+            1000,
+            Some(7200),
+            false,
+            false,
+            Some(5.0),
+            Some(5.0),
+        );
+        assert!((recent_wip - 0.0).abs() < 1e-9);
+
+        // Ignored is -0.8
+        let ignored =
+            compute_movie_signal(1, 0, Some(7200), true, true, Some(0.0), Some(0.0));
+        assert!((ignored - (-0.8)).abs() < 1e-9);
+
+        // Series depth: 0.2 + 0.07 * watched_episodes, capped at 0.9
+        let s3 = compute_series_signal(3, 0, false, false, false, Some(0.0));
+        assert!((s3 - 0.41).abs() < 1e-9);
+        let s20 = compute_series_signal(20, 0, false, false, false, Some(0.0));
+        assert!((s20 - 0.9).abs() < 1e-9);
+
+        // Recency decay at 365 days = weight * 0.75
+        let decayed = recency_decay(0.8, 365.0);
+        assert!((decayed - 0.6).abs() < 1e-9);
+        // Negative signals do not decay
+        assert!((recency_decay(-0.8, 365.0) - (-0.8)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v2_idf_and_bayesian_shrinkage() {
+        // Rare tag has higher IDF than common tag
+        assert!(tag_idf(100.0, 2.0) > tag_idf(100.0, 50.0));
+        // Bayesian shrinkage pulls extreme ratings toward 6.4
+        let high = bayesian_rating(Some(10.0)).unwrap();
+        assert!((high - (500.0 + 160.0) / 75.0).abs() < 1e-9);
+        let low = bayesian_rating(Some(2.0)).unwrap();
+        assert!(low > 2.0 && low < 6.4);
+        assert_eq!(bayesian_rating(None), None);
+    }
+
+    #[test]
+    fn v2_mood_parsing_and_unknown_400() {
+        for slug in [
+            "mind-bending",
+            "cozy",
+            "edge-of-seat",
+            "dark-gritty",
+            "feel-good",
+            "epic-worlds",
+            "laugh-out-loud",
+            "tearjerker",
+            "MIND-BENDING",
+        ] {
+            assert!(
+                parse_optional_mood(Some(slug))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(
+            parse_optional_mood(None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_optional_mood(Some("  "))
+                .unwrap()
+                .is_none()
+        );
+
+        let err = parse_optional_mood(Some("nonexistent-vibe")).unwrap_err();
+        assert_eq!(
+            err.into_response()
+                .status(),
+            http::StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn v2_diversity_caps_primary_genre_at_3_in_top_12() {
+        let mut items = Vec::new();
+        // 6 Action items with high scores, followed by 10 Drama/Comedy/Sci-Fi items
+        for i in 0..6 {
+            items.push(ScoredCandidate {
+                item: RecommendationItem {
+                    id: Uuid::new_v4(),
+                    title: format!("Action {i}"),
+                    kind: db::MediaKind::Movie,
+                    year: Some(2024),
+                    rating: Some(8.0),
+                    genres: vec!["Action".to_string()],
+                    match_reason: "test".to_string(),
+                    score: 90.0 - i as f64,
+                    ready_to_play: false,
+                },
+                primary_genre: Some("Action".to_string()),
+            });
+        }
+        for (idx, g) in [
+            "Drama", "Drama", "Drama", "Comedy", "Comedy", "Comedy", "Sci-Fi",
+            "Sci-Fi", "Sci-Fi", "Horror",
+        ]
+        .iter()
+        .enumerate()
+        {
+            items.push(ScoredCandidate {
+                item: RecommendationItem {
+                    id: Uuid::new_v4(),
+                    title: format!("{g} {idx}"),
+                    kind: db::MediaKind::Movie,
+                    year: Some(2024),
+                    rating: Some(7.5),
+                    genres: vec![(*g).to_string()],
+                    match_reason: "test".to_string(),
+                    score: 70.0 - idx as f64,
+                    ready_to_play: false,
+                },
+                primary_genre: Some((*g).to_string()),
+            });
+        }
+
+        let res = diversify_top_window(items);
+        let action_in_top_12 = res
+            .iter()
+            .take(12)
+            .filter(|i| {
+                i.genres
+                    .first()
+                    .map(String::as_str)
+                    == Some("Action")
+            })
+            .count();
+        assert_eq!(action_in_top_12, 3);
+        // Deferred Action items are still preserved after slot 12
+        assert_eq!(res.len(), 16);
+    }
+
+    async fn add_person_relation(
+        db: &SqlitePool,
+        media_id: Uuid,
+        person_id: Uuid,
+        role: &str,
+        weight: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO media_relations (relation_id, left_media_id, right_media_id, weight, role) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(media_id)
+        .bind(person_id)
+        .bind(weight)
+        .bind(role)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_director_affinity_and_ready_to_play_boost() {
+        let db = test_db().await;
+        let user = Uuid::new_v4();
+        let today = now_day();
+        let ts = at(today, 1);
+
+        let director = add_media(
+            &db,
+            NewMedia {
+                title: "Denis Villeneuve",
+                kind: "person",
+                ..Default::default()
+            },
+        )
+        .await;
+        let seed = add_media(
+            &db,
+            NewMedia {
+                title: "Arrival",
+                kind: "movie",
+                rating: Some(8.5),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, seed, &["Sci-Fi"]).await;
+        add_person_relation(&db, seed, director, "director", 0).await;
+        set_state(
+            &db,
+            user,
+            seed,
+            State {
+                play_count: 2,
+                favorite: true,
+                last_played: Some(&ts),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // Candidate A: same director + ready to play (via stream child)
+        let cand_dir_ready = add_media(
+            &db,
+            NewMedia {
+                title: "Dune",
+                kind: "movie",
+                rating: Some(8.0),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, cand_dir_ready, &["Sci-Fi"]).await;
+        add_person_relation(&db, cand_dir_ready, director, "director", 0).await;
+        add_media(
+            &db,
+            NewMedia {
+                title: "Dune 4K Stream",
+                kind: "stream",
+                parent: Some(cand_dir_ready),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // Candidate B: same genre, no director, ready via streams_refreshed_at
+        let cand_ready_only = add_media(
+            &db,
+            NewMedia {
+                title: "Ready SciFi",
+                kind: "movie",
+                rating: Some(8.0),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, cand_ready_only, &["Sci-Fi"]).await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = '2026-12-15 00:00:00' WHERE id = ?")
+            .bind(cand_ready_only)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        // Candidate C: same genre, not ready
+        let cand_not_ready = add_media(
+            &db,
+            NewMedia {
+                title: "Unready SciFi",
+                kind: "movie",
+                rating: Some(8.0),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, cand_not_ready, &["Sci-Fi"]).await;
+
+        let r = compute_recommendations(&db, user, 10, None)
+            .await
+            .unwrap();
+        let titles: Vec<&str> = r
+            .items
+            .iter()
+            .map(|i| {
+                i.title
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(titles, ["Dune", "Ready SciFi", "Unready SciFi"]);
+        assert!(r.items[0].ready_to_play);
+        assert!(r.items[1].ready_to_play);
+        assert!(!r.items[2].ready_to_play);
+        // Ready-to-play adds +4.0 over otherwise identical candidate
+        assert!((r.items[1].score - r.items[2].score - 4.0).abs() < 0.02);
+        // Director affinity boosts Dune above Ready SciFi
+        assert!(r.items[0].score > r.items[1].score);
+    }
+
+    #[tokio::test]
+    async fn v2_mood_filter_and_shelves_work_end_to_end() {
+        let db = test_db().await;
+        let user = Uuid::new_v4();
+        let today = now_day();
+        let ts = at(today, 2);
+
+        let seed1 = add_media(
+            &db,
+            NewMedia {
+                title: "Inception",
+                kind: "movie",
+                rating: Some(8.8),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, seed1, &["Sci-Fi", "Thriller"]).await;
+        set_state(
+            &db,
+            user,
+            seed1,
+            State {
+                play_count: 2,
+                favorite: true,
+                last_played: Some(&ts),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let scifi_cand = add_media(
+            &db,
+            NewMedia {
+                title: "Tenet",
+                kind: "movie",
+                rating: Some(7.5),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, scifi_cand, &["Sci-Fi", "Thriller"]).await;
+
+        let cozy_cand = add_media(
+            &db,
+            NewMedia {
+                title: "Paddington",
+                kind: "movie",
+                rating: Some(8.1),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, cozy_cand, &["Comedy", "Family"]).await;
+
+        let gem_cand = add_media(
+            &db,
+            NewMedia {
+                title: "Hidden Masterpiece",
+                kind: "movie",
+                rating: Some(8.4),
+                ..Default::default()
+            },
+        )
+        .await;
+        add_tags(&db, gem_cand, &["Documentary"]).await;
+
+        // Mood filter: cozy only returns Paddington
+        let cozy =
+            compute_recommendations(&db, user, 10, Some(RecommendationMood::Cozy))
+                .await
+                .unwrap();
+        assert_eq!(
+            cozy.items
+                .len(),
+            1
+        );
+        assert_eq!(cozy.items[0].title, "Paddington");
+
+        // Shelves with limit=1 so Top Picks only takes Tenet, leaving Hidden Gems populated
+        let shelves = compute_recommendation_shelves(&db, user, 1)
+            .await
+            .unwrap();
+        let keys: Vec<&str> = shelves
+            .shelves
+            .iter()
+            .map(|s| {
+                s.key
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(keys[0], "top-picks");
+        assert!(
+            keys.iter()
+                .any(|k| k.starts_with("because-you-liked-"))
+        );
+        assert!(keys.contains(&"hidden-gems"));
+
+        let because = shelves
+            .shelves
+            .iter()
+            .find(|s| {
+                s.key
+                    .starts_with("because-you-liked-")
+            })
+            .unwrap();
+        assert_eq!(because.title, "Because you liked Inception");
+        assert_eq!(because.items[0].title, "Tenet");
+
+        let gems = shelves
+            .shelves
+            .iter()
+            .find(|s| s.key == "hidden-gems")
+            .unwrap();
+        assert!(
+            gems.items
+                .iter()
+                .all(|i| i.title != "Tenet")
+        );
+        assert!(
+            gems.items
+                .iter()
+                .all(|i| i
+                    .rating
+                    .unwrap_or(0.0)
+                    >= 7.2)
+        );
     }
 }

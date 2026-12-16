@@ -55,6 +55,24 @@ pub(super) async fn build_recommendations(
     item_limit: u32,
     metadata_language: Option<&MetadataLanguage>,
 ) -> Result<Vec<api::RecommendationDto>> {
+    if kind == db::MediaKind::Movie
+        && parent_id.is_none()
+        && category_limit > 0
+        && item_limit > 0
+    {
+        let v2_cats = build_v2_movie_recommendations(
+            db,
+            user_id,
+            category_limit,
+            item_limit as usize,
+            metadata_language,
+        )
+        .await?;
+        if !v2_cats.is_empty() {
+            return Ok(v2_cats);
+        }
+    }
+
     // Recently played (up to 7), ordered by last played date.
     let recently_played = db::Media::get_by_filter(
         db,
@@ -351,6 +369,80 @@ async fn build_actor_categories(
                 });
             }
         }
+    }
+
+    Ok(cats)
+}
+
+async fn build_v2_movie_recommendations(
+    db: &sqlx::SqlitePool,
+    user_id: Uuid,
+    category_limit: usize,
+    item_limit: usize,
+    metadata_language: Option<&MetadataLanguage>,
+) -> Result<Vec<api::RecommendationDto>> {
+    let seed_recs = api::remux_plus::compute_movie_seed_recommendations(
+        db,
+        user_id,
+        category_limit,
+        item_limit,
+    )
+    .await?;
+    if seed_recs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut needed_ids: Vec<Uuid> = Vec::new();
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for rec in &seed_recs {
+        if seen.insert(rec.seed_id) {
+            needed_ids.push(rec.seed_id);
+        }
+        for id in &rec.item_ids {
+            if seen.insert(*id) {
+                needed_ids.push(*id);
+            }
+        }
+    }
+
+    let loaded = db::Media::get_by_ids(db, &needed_ids).await?;
+    let translations = db::Translations::load(db, metadata_language, &loaded).await;
+    let by_id: std::collections::HashMap<Uuid, db::Media> = loaded
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect();
+
+    let mut cats = Vec::with_capacity(seed_recs.len());
+    for rec in seed_recs {
+        let items: Vec<api::BaseItemDto> = rec
+            .item_ids
+            .iter()
+            .filter_map(|id| {
+                by_id
+                    .get(id)
+                    .cloned()
+            })
+            .map(|m| api::db_media_to_item(m, false, &translations))
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let baseline_name = translations
+            .title(&rec.seed_id)
+            .map(str::to_string)
+            .unwrap_or(rec.seed_title);
+        let rec_type = if rec.favorite {
+            api::RecommendationType::SimilarToLikedItem
+        } else {
+            api::RecommendationType::SimilarToRecentlyPlayed
+        };
+        cats.push(api::RecommendationDto {
+            category_id: Some(rec.seed_id),
+            recommendation_type: rec_type,
+            baseline_item_name: Some(baseline_name),
+            baseline_item_id: Some(rec.seed_id),
+            items,
+        });
     }
 
     Ok(cats)
