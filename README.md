@@ -32,8 +32,8 @@
 - **Works with your Jellyfin clients**  
   Infuse, Swiftfin, Jellyfin for Android, and any other Jellyfin-compatible client works without changes.
 
-- **Official client and bundled web UI**  
-  Remux has its own client: [remux-client](https://github.com/lostb1t/remux-client). The server also bundles the web version, so you can open it in a browser right away without installing anything.
+- **Companion client and bundled web UI**  
+  Designed for [remux-plus-client](https://github.com/legendary-cookie/remux-plus-client) (and compatible with upstream [remux-client](https://github.com/lostb1t/remux-client)). Also bundles the web UI directly.
 
 - **Multiple content sources**  
   Stream from Stremio add-ons, local files, WebDAV servers, or torrents. Mix and match across a single library.
@@ -130,12 +130,11 @@ run
 cargo make dev
 ```
 
-### ❤️ Support the Project
+### ❤️ Upstream Credit & Support
 
-- ⭐ **[Star the repository](https://github.com/lostb1t/remux)** on GitHub.
-- 🤝 **Contribute**: Report issues, suggest features, or submit pull requests.
-- ☕ **Donate**:
-  - **[Ko-fi](https://ko-fi.com/lostb1t)**
+Remux Plus is a personal fork of [lostb1t/remux](https://github.com/lostb1t/remux). Please support the upstream project:
+- ⭐ **[Star upstream Remux](https://github.com/lostb1t/remux)** on GitHub.
+- ☕ **Donate to upstream:** **[Ko-fi](https://ko-fi.com/lostb1t)**
 
 ### AI policy
 
