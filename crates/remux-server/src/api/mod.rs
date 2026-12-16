@@ -27,6 +27,7 @@ pub mod playback;
 pub mod playlists;
 pub mod remote_search;
 pub mod remux;
+pub mod remux_plus;
 pub mod search;
 pub mod session;
 pub mod shows;
